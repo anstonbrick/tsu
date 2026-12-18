@@ -43,3 +43,7 @@ Scores are stored in `~/.local/share/terminal-osu/scores.tsv`.
 
 `main.cpp` entry, `sim.hpp` game rules, `audio.hpp` audio clock, `gfx.hpp`/`ui.hpp` software renderer,
 `select.hpp`/`menu.hpp`/`play.hpp`/`results.hpp` screens, `video.hpp` video backgrounds.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Beatmaps you add to `maps/` keep their creators' licences.

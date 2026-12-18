@@ -29,13 +29,24 @@ installs the map. Mirrors rate-limit downloads (osu.direct: 200/hour), so be gen
 
 ## Keys
 
-- Song select: type to search, `F4` ranking source (local / tsu server / osu!), `Up/Down` difficulty, `Left/Right` set, `Tab` sort, `F1` mods, `F2` random, `F3` options, `Enter` play, `Esc` back
+- Menu: `Left/Right` previous / next song, `Space` pause the music, `O` or `F3` settings
+- Song select: type to search, `Up/Down` difficulty, `Left/Right` set, `Tab` sort, `Ctrl+G` group, `Ctrl+F` favourite, `Delete` remove the beatmap (asks first), `F1` mods, `F2` random, `F3` settings, `F4` ranking source (local / tsu server / osu!), `Enter` play, `Esc` back
 - Browse: type to search, `F1` status, `Tab` sort, `F2` no-video, `F3` auto preview, `F4` Downloads folder, `Enter` download / open
-- Play: `Z`/`X` or click, `Esc` pause
-- Results: `Tab` statistics, `R` retry
+- Play: `Z`/`X` or click, `Space` skip intro, `Esc` pause, hold `` ` `` to retry
+- Results: `Tab` statistics, `R` retry, `W` watch the replay
+- Anywhere: `Ctrl+Up/Down` volume
 
-Mods: Easy, No Fail, Half Time, Hidden, Hard Rock, Double Time, Autoplay. Health drains like lazer and you fail at zero (unless No Fail or Autoplay). Hitsounds follow the map (banks, whistle/finish/clap, per-slider-edge, custom sample files); sounds a map doesn't ship are synthesised. Stacked notes are offset like lazer. Star ratings (marked `~`) are my own estimate, not lazer's.
-Scores are stored in `~/.local/share/terminal-osu/scores.tsv`, keyed by the MD5 of the `.osu` file.
+Search accepts filters next to plain words: `stars>5 bpm>=180 length<120 ar=9 cs<4 od hp`, `is:fav`, `is:played` / `is:unplayed`,
+`rank=s`, `artist=camellia`, `mapper=...`, `diff=...`, `tag=...`. Star rating, AR/CS/OD/HP, BPM and length follow the selected mods.
+
+Settings (gear in the toolbar) has master / music / effect volume, audio offset, menu music, background dim, video, hit-error meter,
+cursor trail and frame rate.
+
+Mods: Easy, No Fail, Half Time, Daycore, Hidden, Hard Rock, Sudden Death, Perfect, Double Time, Nightcore, Flashlight, Relax, Autopilot, Spun Out, Autoplay.
+Health drains like lazer and you fail at zero (unless No Fail or Autoplay). Hitsounds follow the map (banks, whistle/finish/clap, per-slider-edge,
+custom sample files); sounds a map doesn't ship are synthesised. Stacked notes are offset like lazer. Star ratings (marked `~`) are my own estimate, not lazer's.
+Scores are stored in `~/.local/share/terminal-osu/scores.tsv`, keyed by the MD5 of the `.osu` file. Every saved score keeps a replay
+(`replays/`, the best five per map); watch it from the results screen or the ranking list in song select. Favourites live in `favourites.txt` next to the scores.
 
 ## Online (optional)
 
@@ -59,6 +70,7 @@ lines in `~/.config/terminal-osu/osu-api.conf`). Results are cached for 6 hours.
 
 ```
 ./build.sh test && ./selftest maps/*/*.osu    # autoplay must get all 300s
+./modtest maps/*/*.osu                         # mods + replay round trip
 ```
 
 `record.py` runs the game in a pty and saves screenshots (needs python `pyte` and `pillow`).

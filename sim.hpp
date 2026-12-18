@@ -117,8 +117,9 @@ class Sim {
     curHist_.push_back({t, p});
     while (curHist_.size() > 2 && curHist_.front().first < t - 3000) curHist_.pop_front();
     cursor_ = p;
-    if (rec_) {  // at most one cursor sample per 8 ms; the latest one is flushed before every key event
-      if (t - recMoveT_ >= 8.0) RecMove(t); else recPending_ = true;
+    if (rec_) {  // every distinct position, so playback is exact
+      recLast_ = p;
+      RecMove(t);
     }
     // spinner rotation
     if (mask_ != 0) {
@@ -150,7 +151,6 @@ class Sim {
     if (down == was) return;
     mask_ = down ? (mask_ | b) : (mask_ & ~b);
     if (rec_) {
-      RecMove(t);
       rec_->push_back({Us(t), (uint8_t)(down ? 1 : 2), (uint8_t)bit, 0, 0});
     }
     keyHist_.push_back({t, mask_});
@@ -158,13 +158,16 @@ class Sim {
     if (down) { keyCount_[bit & 3]++; Press(t); }
   }
 
+  // Time is stepped on a 1 ms grid, so judgements (and the combo/score order they happen in) do not depend on how
+  // often the caller advances — that is what lets a replay reproduce the original play exactly.
   void Advance(double t) {
-    if (t > now_) now_ = t;
-    t = now_;
-    Drain(t);
-    for (size_t i = first_; i < objs_.size() && objs_[i].time <= t; i++)
-      if (!st_[i].done) Update(i, t);
-    while (first_ < objs_.size() && st_[first_].done) first_++;
+    if (t <= now_) return;
+    if (now_ < -1e8) now_ = std::floor(t) - 1.0;  // first call: start the grid here
+    while (now_ < t) {
+      const double next = std::min(t, std::floor(now_) + 1.0);
+      now_ = next;
+      Step(now_);
+    }
     while (!popups_.empty() && popups_.front().time < t - 1500) popups_.pop_front();
   }
 
@@ -180,8 +183,6 @@ class Sim {
   static int32_t Us(double t) { return (int32_t)std::max(-2e9, std::min(2e9, std::round(t * 1000.0))); }
   void RecMove(double t) {
     rec_->push_back({Us(t), 0, 0, (float)cursor_.x, (float)cursor_.y});
-    recMoveT_ = t;
-    recPending_ = false;
   }
   Vec2 CursorAt(double t) const {
     if (curHist_.empty()) return cursor_;
@@ -286,6 +287,13 @@ class Sim {
   }
 
   // Continuous drain between the last and the current time, skipping break periods.
+  void Step(double t) {
+    Drain(t);
+    for (size_t i = first_; i < objs_.size() && objs_[i].time <= t; i++)
+      if (!st_[i].done) Update(i, t);
+    while (first_ < objs_.size() && st_[first_].done) first_++;
+  }
+
   void Drain(double t) {
     if (drain_ <= 0 || objs_.empty()) return;
     double a = std::max(lastDrainT_, drainStart_), b = std::min(t, endTime_);
@@ -380,10 +388,11 @@ class Sim {
     if (o.kind == HitObject::Circle) {
       if (t > o.time + bm_.w50 + kGrace) Apply(i, J_MISS, o.time + bm_.w50, true);
     } else if (o.kind == HitObject::Slider) {
-      if (!s.headResolved && t > o.time + bm_.w50 + kGrace) HeadResult(i, J_MISS, o.time + bm_.w50);
+      // Head-miss vs. nested events are resolved in time order, whatever the frame pacing (keeps replays exact).
       s.tracking = t >= o.time && t <= o.endTime && TrackedAt(t, o);
       while (s.nextEv < o.events.size() && o.events[s.nextEv].time <= t - kGrace) {
         const SliderEvent& ev = o.events[s.nextEv];
+        if (!s.headResolved && ev.time >= o.time + bm_.w50) HeadResult(i, J_MISS, o.time + bm_.w50);
         if (TrackedAt(ev.time, o)) {
           s.evHit[s.nextEv] = 1;
           s.nestedHit++;
@@ -408,6 +417,7 @@ class Sim {
         }
         s.nextEv++;
       }
+      if (!s.headResolved && t > o.time + bm_.w50 + kGrace) HeadResult(i, J_MISS, o.time + bm_.w50);
       if (t >= o.endTime && s.nextEv >= o.events.size()) {
         double ratio = (double)s.nestedHit / (double)(o.events.size() + 1);
         int r = ratio >= 0.9999 ? J_300 : ratio >= 0.5 ? J_100 : ratio > 0 ? J_50 : J_MISS;
@@ -446,8 +456,7 @@ class Sim {
   bool noFail_ = false, failed_ = false, spunOut_ = false;
   int failMode_ = 0;
   std::vector<ReplayEvt>* rec_ = nullptr;
-  double recMoveT_ = -1e18;
-  bool recPending_ = false;
+  Vec2 recLast_{-1e9f, -1e9f};
 };
 
 // ───────────────────────── autopilot ─────────────────────────

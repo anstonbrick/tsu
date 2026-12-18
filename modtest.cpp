@@ -97,6 +97,41 @@ int main(int argc, char** argv) {
       CHECK(A.score == B.score, "replay score mismatch %ld vs %ld", A.score, B.score);
       if (lag == 40.0) printf("  replay: %zu events, live 300=%d 100=%d 50=%d miss=%d  replay 300=%d 100=%d 50=%d miss=%d\n", rec.size(), A.n300, A.n100, A.n50, A.nMiss, B.n300, B.n100, B.n50, B.nMiss);
     }
+    // Replay with realistic timing: fractional input times, jittery frame pacing (a different jitter for live and replay)
+    for (double lag : {18.0, 40.0}) {
+      std::vector<ReplayEvt> rec;
+      Sim live(bm);
+      live.SetNoFail(true);
+      live.SetRecorder(&rec);
+      Autopilot ap(bm);
+      uint32_t seed = 12345;
+      auto jit = [&]() { seed = seed * 1664525u + 1013904223u; return 12.0 + (seed >> 16) % 1000 / 1000.0 * 9.0; };  // 12..21 ms frames
+      double nextFrame = -1000 + jit();
+      for (double t = -1000; t <= end; t += 1.37) {
+        live.SetCursor(t, ap.PosAt(t));
+        const int want = ap.MaskAt(t - lag);
+        for (int bit = 0; bit < 2; bit++)
+          if (((want >> bit) & 1) != ((live.mask() >> bit) & 1)) live.SetKey(t, bit, (want >> bit) & 1);
+        if (t >= nextFrame) { live.Advance(t); nextFrame = t + jit(); }
+      }
+      live.Advance(end + 5000);
+      Replay r;
+      r.md5 = "00000000000000000000000000000000"; r.mods = 0; r.when = 2; r.ev = rec;
+      const std::string path = "/tmp/tsu-modtest2.tsur";
+      CHECK(SaveReplay(r, path), "replay save failed");
+      Replay back;
+      CHECK(LoadReplay(path, back), "replay load failed");
+      Sim again(bm);
+      again.SetNoFail(true);
+      ReplayDriver rd(back.ev);
+      seed = 987654321;
+      for (double t = -1000; t <= end + 5000; t += jit()) { rd.Drive(again, t); again.Advance(t); }
+      again.Advance(end + 5000);
+      const Stats &A = live.stats(), &B = again.stats();
+      CHECK(A.n300 == B.n300 && A.n100 == B.n100 && A.n50 == B.n50 && A.nMiss == B.nMiss && A.maxCombo == B.maxCombo && A.score == B.score,
+            "jittered replay mismatch (lag %.0f): live %d/%d/%d/%d combo %d score %ld  replay %d/%d/%d/%d combo %d score %ld", lag,
+            A.n300, A.n100, A.n50, A.nMiss, A.maxCombo, A.score, B.n300, B.n100, B.n50, B.nMiss, B.maxCombo, B.score);
+    }
     // Relax + autopilot cursor: all hits without a key press from the player
     {
       Sim sim(bm);

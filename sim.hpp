@@ -111,14 +111,18 @@ class Sim {
   }
 
   // ── input ──
+  // Inputs are quantised to what a replay file stores (microseconds, float positions), so that a replay sees exactly
+  // the same numbers as the live play did.
+  static double QT(double t) { return std::round(t * 1000.0) / 1000.0; }
   void SetCursor(double t, Vec2 p) {
+    t = QT(t);
+    p = {(double)(float)p.x, (double)(float)p.y};
     t = std::max(t, lastInputT_);
     lastInputT_ = t;
     curHist_.push_back({t, p});
     while (curHist_.size() > 2 && curHist_.front().first < t - 3000) curHist_.pop_front();
     cursor_ = p;
     if (rec_) {  // every distinct position, so playback is exact
-      recLast_ = p;
       RecMove(t);
     }
     // spinner rotation
@@ -143,7 +147,7 @@ class Sim {
   }
 
   void SetKey(double t, int bit, bool down) {
-    t = std::max(t, lastInputT_);
+    t = std::max(QT(t), lastInputT_);
     lastInputT_ = t;
     if (t > now_) Advance(t);
     const int b = 1 << bit;
@@ -456,7 +460,6 @@ class Sim {
   bool noFail_ = false, failed_ = false, spunOut_ = false;
   int failMode_ = 0;
   std::vector<ReplayEvt>* rec_ = nullptr;
-  Vec2 recLast_{-1e9f, -1e9f};
 };
 
 // ───────────────────────── autopilot ─────────────────────────

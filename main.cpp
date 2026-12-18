@@ -513,7 +513,10 @@ int main(int argc, char** argv) {
     bool retry;
     Replay rep;  // the replay on offer: the one just recorded, or one picked in song select
     bool haveRep = false, watch = false;
-    if (!c.replay.empty() && LoadReplay(c.replay, rep) && rep.md5 == app.maps[c.mapIdx].bm.md5) haveRep = watch = true;
+    if (!c.replay.empty()) {
+      if (!LoadReplay(c.replay, rep) || rep.md5 != app.maps[c.mapIdx].bm.md5) { inSelect = true; continue; }  // missing / damaged replay: back to song select, never a surprise normal play
+      haveRep = watch = true;
+    }
     do {
       retry = false;
       const Beatmap& bm = app.maps[c.mapIdx].bm;

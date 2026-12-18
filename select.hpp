@@ -87,6 +87,7 @@ struct SelectScreenState {
   std::vector<ScoreRec> board;
   int boardSrc = 0;  // ranking panel source: 0 local, 1 tsu server, 2 osu! (official, read-only)
   double t = 0;
+  BgFade bgf;
 };
 
 inline void RebuildView(App& app, SelectScreenState& st, int keepMapIdx) {
@@ -172,9 +173,8 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
   const int rows = app.L.rows;
   const int mi = SelectedMap(app, st);
   const MapEntry* cur = mi >= 0 ? &app.maps[mi] : nullptr;
-  const Img& bg = cur ? app.Backdrop(cur->bm) : app.Backdrop(Beatmap{});
 
-  f.Backdrop(bg, 0.5f, {18, 22, 30}, {10, 12, 18});
+  app.PaintBackdrop(f, st.bgf, cur ? &cur->bm : nullptr, dt, 0.5f, {18, 22, 30}, {10, 12, 18});
   // lazer's side gradients: black 0.3->0 over the left 60%, 0->0.5 over the right
   f.BoxPaint(0, 0, f.wu, f.hu, [&](double x, double) {
     float l = x < f.wu * 0.6 ? 0.3f * (float)(1 - x / (f.wu * 0.6)) : 0.f;
@@ -234,16 +234,17 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
       if (it.isSet) {
         const MapSet& s = app.sets[st.view.sets[it.v]];
         const Beatmap& b0 = app.maps[s.maps.front()].bm;
-        const Img& sbg = app.Backdrop(b0);
+        const Img* sbg = app.BackdropIf(b0);  // null while a worker thread is still decoding it
+        const float sfade = (float)Clamp01(app.BackdropAge(b0) / 0.35);
         RGB edge = isSelSet ? Hex(0x4ebfff) : col::Black;
         f.Shadow(x0, y0, x1, y1, 10, kShear, isSelSet ? 10 : 5, edge, isSelSet ? 0.75f : 0.35f);
         f.Shape(x0, y0, x1, y1, 10, kShear, [&](double ux, double uy) {
           float a = (float)Clamp01((ux - x0) / (x1 - x0));
           RGB base = Mix(pal.Background5(), pal.Background4(), a);
-          if (sbg.ok()) {
-            int ix = std::min(sbg.W - 1, std::max(0, (int)(ux * f.u / f.cv.pw))), iy = std::min(sbg.H - 1, std::max(0, (int)(uy * f.u / f.cv.ph)));
-            RGB im = sbg.px[(size_t)iy * sbg.W + ix] * 0.8f;
-            base = Mix(base, im, Clamp01(a * 1.25 - 0.2) * 0.92f);
+          if (sbg && sbg->ok()) {
+            int ix = std::min(sbg->W - 1, std::max(0, (int)(ux * f.u / f.cv.pw))), iy = std::min(sbg->H - 1, std::max(0, (int)(uy * f.u / f.cv.ph)));
+            RGB im = sbg->px[(size_t)iy * sbg->W + ix] * 0.8f;
+            base = Mix(base, im, Clamp01(a * 1.25 - 0.2) * 0.92f * sfade);
           }
           if (hov || isSelSet) base = Mix(base, col::White, hov ? 0.10f : 0.06f);
           return Paint{base, 1};
@@ -672,18 +673,37 @@ inline SelResult SelectScreen(App& app) {
     }
 
     int mi = SelectedMap(app, st);
-    if (mi >= 0) app.preview.Request(app.maps[mi].bm);
+    if (mi >= 0) {
+      app.preview.Request(app.maps[mi].bm);
+      // Warm up the neighbours: pictures for a window around the selection (far to near, so the nearest are
+      // decoded first), previews for the next few sets, so stepping onto them is instant.
+      const int ns = (int)st.view.sets.size();
+      for (int dd = 9; dd >= 1; dd--)
+        for (int sg : {1, -1}) {
+          const int v = st.vSet + sg * dd;
+          if (v >= 0 && v < ns) app.BackdropIf(app.maps[app.sets[st.view.sets[v]].maps.front()].bm);
+        }
+      for (int dd = 1; dd <= 2; dd++)
+        for (int sg : {1, -1}) {
+          const int v = st.vSet + sg * dd;
+          if (v >= 0 && v < ns) app.preview.Prefetch(app.maps[app.sets[st.view.sets[v]].maps.front()].bm);
+        }
+    }
     std::string key = mi >= 0 ? ScoreKey(app.maps[mi].bm) : "";
     if (key != st.boardKey) { st.boardKey = key; st.board = key.empty() ? std::vector<ScoreRec>{} : LoadScores(key); }
 
+    const double tp0 = NowS();
     Frame f(app.cv, *app.scr, app.avg, app.L);
     DrawSelect(app, st, f, dt);
     f.End();
+    const double tp1 = NowS();
     st.lastHot = f.hot;
     lastU = f.u;
     int h = app.mx >= 0 ? HitTestHot(f.hot, f.u, app.mx, app.my) : -1;
     st.hover = h < 0 ? -1 : h;
     app.Present();
+    static FILE* prof = getenv("TSU_PROF") ? fopen(getenv("TSU_PROF"), "a") : nullptr;  // dev aid: per-frame timings
+    if (prof) { fprintf(prof, "draw %.1f present %.1f total %.1f ms %zu bytes\n", (tp1 - tp0) * 1000, (NowS() - tp1) * 1000, (NowS() - fs) * 1000, app.lastBytes); fflush(prof); }
     app.Sleep(fs);
   }
 }

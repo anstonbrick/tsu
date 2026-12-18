@@ -16,6 +16,7 @@ inline MenuResult MainMenu(App& app) {
   St st = St::Initial;
   Smooth logoX, open;
   double t = 0, lastU = 1;
+  BgFade bgf;
   std::vector<Hot> lastHot;
   int hover = -1;
   std::string toast;
@@ -118,7 +119,7 @@ inline MenuResult MainMenu(App& app) {
     Frame f(app.cv, *app.scr, app.avg, app.L);
     const Beatmap* cur = nullptr;
     if (!app.maps.empty()) cur = &app.maps[std::min<int>(g_selMem.mapIdx, (int)app.maps.size() - 1)].bm;
-    f.Backdrop(cur ? app.Backdrop(*cur) : app.Backdrop(Beatmap{}), 0.42f, {20, 24, 34}, {10, 12, 18});
+    app.PaintBackdrop(f, bgf, cur, dt, 0.42f, {20, 24, 34}, {10, 12, 18});
     f.BoxPaint(0, 0, f.wu, f.hu, [&](double, double y) { return Paint{col::Black, (float)(0.1 + 0.25 * y / f.hu)}; });
 
     const double cx = logoX.To(wide ? f.wu * 0.30 : f.wu / 2, dt, 8), cy = f.hu / 2;

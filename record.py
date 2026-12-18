@@ -143,7 +143,7 @@ def mouse_motion(r, x0, y0, x1, y1, n=40, dt=0.004):
 def main():
     scen, out = sys.argv[1], sys.argv[2]
     extra = sys.argv[3:]
-    if scen in ('select', 'mods', 'search', 'game', 'results'):
+    if scen in ('select', 'scroll', 'mods', 'search', 'game', 'results'):
         extra = ['--select'] + extra
     if scen in ('browse', 'browse_dl'):
         extra = ['--browse'] + extra
@@ -183,6 +183,10 @@ def main():
         mouse_motion(r, 2200, 900, 2300, 640, n=30)
         r.wait(0.3); r.snap('hover')
         r.send('\x1b[C'); r.wait(0.5); r.snap('right')
+    elif scen == 'scroll':
+        for i in range(int(os.environ.get('SCROLL_N', '30'))):
+            r.send('\x1b[C'); r.wait(0.12)
+        r.wait(0.5); r.snap('scrolled')
     elif scen == 'mods':
         r.send('\x1b[P'); r.wait(0.6); r.snap('mods')
         r.send('\x1b[32u'); r.wait(0.3); r.send('\x1b[C'); r.send('\x1b[32u'); r.wait(0.4); r.snap('mods_toggled')

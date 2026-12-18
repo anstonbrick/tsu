@@ -179,6 +179,20 @@ class Frame {
     }
   }
 
+  // Crossfade between two backdrops (either may be null = the gradient fallback); t = 0 shows `from`, 1 shows `to`.
+  void BackdropMix(const Img* from, const Img* to, float t, float dim, RGB fallbackA, RGB fallbackB) {
+    auto good = [&](const Img* i) { return i && i->ok() && i->W == cv.W && i->H == cv.H; };
+    const bool hf = good(from), ht = good(to);
+    if (t >= 1.f || (!hf && !ht)) { Backdrop(ht ? *to : Img{}, dim, fallbackA, fallbackB); return; }
+    for (int y = 0; y < cv.H; y++) {
+      const RGB fb = Mix(fallbackA, fallbackB, (float)y / std::max(1, cv.H - 1));
+      for (int x = 0; x < cv.W; x++) {
+        const size_t i = (size_t)y * cv.W + x;
+        cv.px[i] = Mix(hf ? from->px[i] * dim : fb, ht ? to->px[i] * dim : fb, t);
+      }
+    }
+  }
+
   // ── text (cell grid; drawn in End()) ──
   struct Txt {
     int cx, cy;

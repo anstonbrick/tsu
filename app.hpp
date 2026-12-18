@@ -3,6 +3,7 @@
 #pragma once
 #include <unistd.h>
 
+#include <condition_variable>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -34,7 +35,22 @@ struct MapSet {
   std::vector<int> maps;  // indices into App::maps, ascending star rating
 };
 
+// Crossfading backdrop state (one per screen). lazer: the old picture fades out over 250 ms, the new one in over 500 ms.
+struct BgFade {
+  std::string from, to;
+  double t = 1;
+  bool init = false;
+};
+
 struct App {
+  ~App() {
+    {
+      std::lock_guard<std::mutex> l(bgMu_);
+      bgQuit_ = true;
+    }
+    bgCv_.notify_all();
+    for (auto& t : bgTh_) t.join();
+  }
   term::Caps caps;
   term::Size size;
   term::Input input;
@@ -55,7 +71,9 @@ struct App {
   int fps = 60;
   double mx = -1, my = -1;  // last pointer position, window pixels
   std::map<std::string, Img> bgCache;
+  std::map<std::string, double> bgArrive;
   double lastFrame = 0;
+  size_t lastBytes = 0;  // size of the last presented diff (dev aid)
 
   void LoadConf() {
     std::ifstream f(confPath);
@@ -82,6 +100,14 @@ struct App {
     scr = std::make_unique<Screen>(L.cols, L.rows);
     avg.assign((size_t)L.cols * L.rows, {});
     bgCache.clear();
+    bgArrive.clear();
+    {
+      std::lock_guard<std::mutex> l(bgMu_);
+      bgGen_++;  // drop decodes made for the old size
+      bgWant_.clear();
+      bgDone_.clear();
+      bgW_ = cv.W; bgH_ = cv.H; bgPar_ = SubPixelAspect();
+    }
     pres.Invalidate();
   }
   void CheckResize() {
@@ -89,6 +115,7 @@ struct App {
   }
   void Present() {
     std::string d = pres.Diff(*scr);
+    lastBytes = d.size();
     size_t off = 0;
     while (off < d.size()) {
       ssize_t n = write(STDOUT_FILENO, d.data() + off, d.size() - off);
@@ -115,14 +142,69 @@ struct App {
 
   double SubPixelAspect() const { return (L.ch / 3.0) / (L.cw / 2.0); }
 
-  // Backdrop for a beatmap (decoded once per terminal size).
+  // Backdrop for a beatmap (decoded once per terminal size). Blocks while decoding: use for gameplay / results
+  // where the picture is needed anyway. Menus use BackdropIf() so scrolling never stalls on ffmpeg.
   const Img& Backdrop(const Beatmap& bm) {
     std::string key = bm.dir + "/" + bm.bgFile;
     auto it = bgCache.find(key);
     if (it != bgCache.end()) return it->second;
+    {
+      std::lock_guard<std::mutex> l(bgMu_);
+      auto d = bgDone_.find(key);
+      if (d != bgDone_.end()) { Img& r = bgCache[key] = std::move(d->second); bgDone_.erase(d); return r; }
+    }
     Img im;
     if (!bm.bgFile.empty()) LoadImg(key, cv.W, cv.H, im, 2, SubPixelAspect());
     return bgCache[key] = std::move(im);
+  }
+  // Non-blocking: the decoded backdrop, or null while a worker thread is still loading it (queued on first call;
+  // the most recently asked-for picture is decoded first). Pointers stay valid until the next resize.
+  const Img* BackdropIf(const Beatmap& bm) {
+    const std::string key = bm.dir + "/" + bm.bgFile;
+    auto it = bgCache.find(key);
+    if (it != bgCache.end()) return &it->second;
+    if (bm.bgFile.empty()) return &(bgCache[key] = Img{});
+    std::lock_guard<std::mutex> l(bgMu_);
+    auto d = bgDone_.find(key);
+    if (d != bgDone_.end()) {
+      bgArrive[key] = NowS();
+      Img& r = bgCache[key] = std::move(d->second);
+      bgDone_.erase(d);
+      return &r;
+    }
+    if (!bgInflight_.count(key)) {
+      bgWant_[key] = ++bgTouch_;
+      if (bgTh_.empty()) {
+        if (bgW_ == 0) { bgW_ = cv.W; bgH_ = cv.H; bgPar_ = SubPixelAspect(); }
+        for (int i = 0; i < 2; i++) bgTh_.emplace_back([this] { BgLoop(); });
+      }
+      bgCv_.notify_one();
+    }
+    return nullptr;
+  }
+  // Seconds since the picture for this beatmap finished loading (large when it was cached from the start).
+  double BackdropAge(const Beatmap& bm) const {
+    auto it = bgArrive.find(bm.dir + "/" + bm.bgFile);
+    return it == bgArrive.end() ? 1e9 : NowS() - it->second;
+  }
+  // Paints the screen backdrop for `bm` (may be null), loading on a worker thread and crossfading between pictures.
+  void PaintBackdrop(Frame& f, BgFade& fd, const Beatmap* bm, double dt, float dim, RGB a, RGB b) {
+    const Beatmap none;
+    const Beatmap& m = bm ? *bm : none;
+    const std::string key = m.dir + "/" + m.bgFile;
+    if (BackdropIf(m)) {
+      if (!fd.init) { fd.from = fd.to = key; fd.t = 1; fd.init = true; }
+      else if (key != fd.to) { fd.from = fd.to; fd.to = key; fd.t = 0; }
+    }
+    fd.t = std::min(1.0, fd.t + dt / 0.5);
+    auto look = [&](const std::string& k) -> const Img* {
+      auto it = bgCache.find(k);
+      return it == bgCache.end() ? nullptr : &it->second;
+    };
+    // OutCubic (close to lazer's OutQuint), in 5 steps: every step repaints the whole screen, so a smooth 60 fps
+    // fade would push ~15 MB/s through the terminal for a half-second effect.
+    const float e = std::round((float)(1 - std::pow(1 - fd.t, 3)) * 5.f) / 5.f;
+    f.BackdropMix(fd.init ? look(fd.from) : nullptr, fd.init ? look(fd.to) : nullptr, e, dim, a, b);
   }
 
   void Rebuild() {  // group difficulties into sets
@@ -185,6 +267,38 @@ struct App {
     std::string dir, err;
     return net::InstallOsz(osz, mapsDir, 0, "", fs::path(osz).stem().string(), dir, err);
   }
+
+ private:
+  void BgLoop() {
+    std::unique_lock<std::mutex> lk(bgMu_);
+    while (!bgQuit_) {
+      if (bgWant_.empty()) { bgCv_.wait(lk); continue; }
+      auto best = bgWant_.begin();
+      for (auto it = bgWant_.begin(); it != bgWant_.end(); ++it)
+        if (it->second > best->second) best = it;
+      const std::string key = best->first;
+      bgWant_.erase(best);
+      bgInflight_.insert(key);
+      const int W = bgW_, H = bgH_, gen = bgGen_;
+      const double par = bgPar_;
+      lk.unlock();
+      Img im;
+      LoadImg(key, W, H, im, 2, par);  // failure leaves an empty image: cached so it isn't retried
+      lk.lock();
+      bgInflight_.erase(key);
+      if (gen == bgGen_) bgDone_[key] = std::move(im);
+    }
+  }
+  std::mutex bgMu_;
+  std::condition_variable bgCv_;
+  std::map<std::string, long> bgWant_;  // pending path -> recency stamp
+  std::map<std::string, Img> bgDone_;
+  std::set<std::string> bgInflight_;
+  std::vector<std::thread> bgTh_;
+  long bgTouch_ = 0;
+  int bgGen_ = 0, bgW_ = 0, bgH_ = 0;
+  double bgPar_ = 1;
+  bool bgQuit_ = false;
 };
 
 // ───────────────────────── shared drawing ─────────────────────────

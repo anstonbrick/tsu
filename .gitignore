@@ -1,0 +1,9 @@
+# build outputs
+/tsu
+/selftest
+/negtest
+/pipetest
+/audiotest
+*.ppm
+# beatmaps belong to their creators - keep them local
+/maps/

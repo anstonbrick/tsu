@@ -245,7 +245,7 @@ inline MultiOut MultiScreen(App& app) {
     };
     InEvent e;
     bool leave = false;
-    while (!leave && app.input.Pop(e)) {
+    while (!leave && app.Pop(e)) {
       if (e.kind == InEvent::MOUSE) {
         app.MousePx(e, app.mx, app.my);
         if (!e.motion && !e.wheel && e.down && e.btn == 0) {

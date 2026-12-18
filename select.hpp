@@ -7,6 +7,7 @@
 #include "app.hpp"
 #include "lb.hpp"
 #include "osuapi.hpp"
+#include "settings.hpp"
 
 struct SelMem {
   int mapIdx = 0;
@@ -79,7 +80,7 @@ struct SelectScreenState {
   std::string query;
   int sortMode = 0;
   Smooth scroll;
-  bool modsOpen = false, optOpen = false;
+  bool modsOpen = false;
   int modCursor = 0;
   std::vector<Hot> lastHot;
   int hover = -1;
@@ -470,23 +471,7 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
     f.AddHot(lcx - lr, lcy - lr, lcx + lr, lcy + lr, ID_LOGO);
   }
 
-  DrawToolbar(app, f, std::string());
-
-  // ── options popover ──
-  if (st.optOpen) {
-    const double x0 = 140 + 2 * 126 - 10, w = 340, y1 = f.hu - 56, y0 = y1 - 124;
-    f.CutText(x0 - 30, y0 - 4, x0 + w + 30, y1 + 4);
-    f.Shadow(x0, y0, x0 + w, y1, 10, kShear, 12, col::Black, 0.6f);
-    f.Shape(x0, y0, x0 + w, y1, 10, kShear, [&](double, double) { return Paint{pal.Background5(), 0.98f}; });
-    f.Shape(x0, y0, x0 + w, y1, 10, kShear, [&](double, double) { return Paint{Hex(0x8866ee), 0.9f}; }, 1.6);
-    char b[64];
-    f.Text(x0 + 28, y0 + 24, "Options", col::White, T_BOLD);
-    snprintf(b, sizeof b, "Visual offset  %+d ms", (int)app.offsetMs);
-    f.Text(x0 + 28, y0 + 54, b, pal.Light1(), T_BOLD);
-    f.Text(x0 + 28, y0 + 74, "←/→  adjust by 5 ms", pal.Light4(), 0);
-    f.Text(x0 + 28, y0 + 90, "− = circles appear later", pal.Light4(), T_DIM, w - 44);
-    f.Text(x0 + 28, y0 + 108, "F3 / Esc close", pal.Dark1(), T_DIM);
-  }
+  DrawToolbar(app, f, std::string(), true);
 
   // ── mod select overlay ──
   if (st.modsOpen) {
@@ -502,7 +487,9 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
     int n;
     const ModInfo* mods = ModList(n);
     struct ColDef { const char* name; RGB c; std::vector<int> idx; };
-    std::vector<ColDef> cols = {{"Difficulty Reduction", Hex(0xb2ff66), {0, 1, 2}}, {"Difficulty Increase", Hex(0xff6666), {3, 4, 5}}, {"Automation", Hex(0x66ccff), {6}}};
+    std::vector<ColDef> cols = {{"Difficulty Reduction", Hex(0xb2ff66), {}}, {"Difficulty Increase", Hex(0xff6666), {}}, {"Automation", Hex(0x66ccff), {}}};
+    for (int i = 0; i < n; i++) cols[mods[i].col].idx.push_back(i);
+    const double pitch = 58, chh = 50;
     const double cwid = (pw - 100) / 3;
     for (int c = 0; c < 3; c++) {
       const double cx0 = px0 + 40 + c * (cwid + 10);
@@ -510,14 +497,14 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
       f.Box(cx0, py0 + 104, cx0 + cwid - 14, py0 + 106, cols[c].c, 0.9f);
       for (size_t k = 0; k < cols[c].idx.size(); k++) {
         const ModInfo& m = mods[cols[c].idx[k]];
-        const double cy0 = py0 + 122 + k * 78, cy1 = cy0 + 68;
+        const double cy0 = py0 + 122 + k * pitch, cy1 = cy0 + chh;
         const bool on = app.mods & m.bit, cur2 = st.modCursor == cols[c].idx[k], hv = st.hover == ID_MODCARD + cols[c].idx[k];
         f.Shape(cx0, cy0, cx0 + cwid - 14, cy1, 10, kShear, [&](double, double) { return Paint{Mix(pal.Background4(), cols[c].c, on ? 0.42f : (hv || cur2) ? 0.12f : 0), 0.98f}; });
         f.Shape(cx0, cy0, cx0 + cwid - 14, cy1, 10, kShear, [&](double, double) { return Paint{on ? cols[c].c : (cur2 ? col::White : pal.Background2()), on || cur2 ? 0.9f : 0.8f}; }, 1.8);
-        f.ShapeSolid(cx0 + 10, cy0 + 12, cx0 + 60, cy1 - 12, 8, 0, cols[c].c, on ? 1.f : 0.7f);
+        f.ShapeSolid(cx0 + 10, cy0 + 8, cx0 + 60, cy1 - 8, 8, 0, cols[c].c, on ? 1.f : 0.7f);
         f.Text(cx0 + 35, (cy0 + cy1) / 2, m.acr, {15, 15, 20}, T_BOLD | T_CENTER);
-        f.Text(cx0 + 74, cy0 + 22, m.name, col::White, T_BOLD, cwid - 100);
-        f.Text(cx0 + 74, cy0 + 42, m.desc, on ? RGB{235, 245, 225} : pal.Light3(), 0, cwid - 100);
+        f.Text(cx0 + 74, cy0 + 17, m.name, col::White, T_BOLD, cwid - 100);
+        f.Text(cx0 + 74, cy0 + 35, m.desc, on ? RGB{235, 245, 225} : pal.Light3(), 0, cwid - 100);
         f.AddHot(cx0, cy0, cx0 + cwid - 14, cy1, ID_MODCARD + cols[c].idx[k]);
       }
     }
@@ -531,8 +518,8 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
     for (int c = 0; c < 3; c++) {
       const double cx0 = px0 + 40 + c * (cwid + 10);
       for (size_t k = 0; k < cols[c].idx.size(); k++) {
-        const double cy0 = py0 + 122 + k * 78;
-        f.AddHot(cx0, cy0, cx0 + cwid - 14, cy0 + 68, ID_MODCARD + cols[c].idx[k]);
+        const double cy0 = py0 + 122 + k * pitch;
+        f.AddHot(cx0, cy0, cx0 + cwid - 14, cy0 + chh, ID_MODCARD + cols[c].idx[k]);
       }
     }
   }
@@ -561,10 +548,7 @@ inline void StepSet(App& app, SelectScreenState& st, int dir) {
 
 inline void ToggleMod(App& app, unsigned bit) {
   app.mods ^= bit;
-  if ((bit == M_EZ) && (app.mods & M_EZ)) app.mods &= ~M_HR;
-  if ((bit == M_HR) && (app.mods & M_HR)) app.mods &= ~M_EZ;
-  if ((bit == M_DT) && (app.mods & M_DT)) app.mods &= ~M_HT;
-  if ((bit == M_HT) && (app.mods & M_HT)) app.mods &= ~M_DT;
+  if (app.mods & bit) app.mods &= ~ModConflicts(bit);
 }
 
 inline SelResult SelectScreen(App& app) {
@@ -589,6 +573,16 @@ inline SelResult SelectScreen(App& app) {
     st.query = q;
     RebuildView(app, st, keep);
   };
+  auto openSettings = [&]() -> bool {  // true = quit the program
+    commit();
+    const int mi = SelectedMap(app, st);
+    const bool quit = SettingsScreen(app, mi >= 0 ? &app.maps[mi].bm : nullptr);
+    app.input.SetFast(nullptr);
+    app.input.Clear();
+    app.pres.Invalidate();
+    app.lastFrame = 0;
+    return quit;
+  };
   auto play = [&]() -> bool {
     int mi = SelectedMap(app, st);
     if (mi < 0) return false;
@@ -601,7 +595,7 @@ inline SelResult SelectScreen(App& app) {
     st.t += dt;
     app.CheckResize();
     InEvent e;
-    while (app.input.Pop(e)) {
+    while (app.Pop(e)) {
       if (e.kind == InEvent::MOUSE) {
         app.MousePx(e, app.mx, app.my);
         if (e.wheel && e.down) {
@@ -612,7 +606,7 @@ inline SelResult SelectScreen(App& app) {
           else if (id >= ID_MODCARD && id < ID_MODCLOSE) { int n; ToggleMod(app, ModList(n)[id - ID_MODCARD].bit); st.modCursor = id - ID_MODCARD; }
           else if (id == ID_BACK) { commit(); return {-1, true, false}; }
           else if (id == ID_MODS) st.modsOpen = true;
-          else if (id == ID_OPTIONS) st.optOpen = !st.optOpen;
+          else if (id == ID_OPTIONS || id == ID_GEAR) { if (openSettings()) return {-1, false, true}; }
           else if (id == ID_RANDOM && !st.view.sets.empty()) {
             st.vSet = rand() % st.view.sets.size();
             st.diff = rand() % app.sets[st.view.sets[st.vSet]].maps.size();
@@ -626,7 +620,7 @@ inline SelResult SelectScreen(App& app) {
             int d = id - ID_DIFF;
             if (d == st.diff) { if (play()) return {SelectedMap(app, st), false, false}; }
             else st.diff = d;
-          } else if (st.optOpen && id < 0) st.optOpen = false;
+          }
         }
         continue;
       }
@@ -642,11 +636,6 @@ inline SelResult SelectScreen(App& app) {
         else if (k == K_ENTER || k == K_SPACE) ToggleMod(app, ModList(n)[st.modCursor].bit);
         else if (k == K_BACKSPACE) app.mods = 0;
         continue;
-      }
-      if (st.optOpen) {
-        if (k == K_ESC || k == K_F3 || k == K_ENTER) { st.optOpen = false; continue; }
-        if (k == K_LEFT) { app.offsetMs -= 5; app.SaveConf(); continue; }
-        if (k == K_RIGHT) { app.offsetMs += 5; app.SaveConf(); continue; }
       }
       if (k == K_ESC) {
         if (!st.query.empty()) setQuery("");
@@ -665,7 +654,7 @@ inline SelResult SelectScreen(App& app) {
           st.vSet = rand() % st.view.sets.size();
           st.diff = rand() % app.sets[st.view.sets[st.vSet]].maps.size();
         }
-      } else if (k == K_F3) st.optOpen = !st.optOpen;
+      } else if (k == K_F3) { if (openSettings()) return {-1, false, true}; }
       else if (k == K_F4) st.boardSrc = (st.boardSrc + 1) % 3;
       else if (k == K_TAB) { st.sortMode = (st.sortMode + 1) % 4; setQuery(st.query); }
       else if (k == K_BACKSPACE) { if (!st.query.empty()) { std::string q = st.query; q.pop_back(); setQuery(q); } }

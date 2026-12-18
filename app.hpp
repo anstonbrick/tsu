@@ -26,13 +26,24 @@ struct MapEntry {
   int set = 0;
 };
 inline double StarsFor(const MapEntry& m, unsigned mods) {
-  if (mods & M_DT) { if (m.stars15 < 0) m.stars15 = StarRating(m.bm, 1.5); return m.stars15; }
-  if (mods & M_HT) { if (m.stars075 < 0) m.stars075 = StarRating(m.bm, 0.75); return m.stars075; }
+  if (ModRate(mods) > 1) { if (m.stars15 < 0) m.stars15 = StarRating(m.bm, 1.5); return m.stars15; }
+  if (ModRate(mods) < 1) { if (m.stars075 < 0) m.stars075 = StarRating(m.bm, 0.75); return m.stars075; }
   return m.stars;
 }
 struct MapSet {
   std::string dir, title, artist, creator, source, tags;
   std::vector<int> maps;  // indices into App::maps, ascending star rating
+};
+
+// User settings (settings screen); persisted in the conf file next to the visual offset.
+struct Settings {
+  float master = 1.f, music = 1.f, effects = 1.f;  // volumes, 0..1
+  float dim = 0.8f;                                // background dim while playing (0 = full picture)
+  bool hitError = true;                            // hit-error meter
+  bool trail = true;                               // cursor trail
+  bool video = true;                               // video backgrounds
+  bool menuMusic = true;                           // preview music in the menus
+  int fps = 60;                                    // render rate
 };
 
 // Crossfading backdrop state (one per screen). lazer: the old picture fades out over 250 ms, the new one in over 500 ms.
@@ -75,19 +86,64 @@ struct App {
   double lastFrame = 0;
   size_t lastBytes = 0;  // size of the last presented diff (dev aid)
 
+  Settings set;
+  double volShownAt = -10;  // when the volume toast was last triggered
+
   void LoadConf() {
     std::ifstream f(confPath);
     std::string k;
     double v;
+    auto vol = [](double x) { return (float)std::max(0.0, std::min(1.0, x)); };
     while (f >> k >> v) {
       if (k == "offset") offsetMs = v;
       else if (k == "mods") mods = (unsigned)v;
+      else if (k == "vol_master") set.master = vol(v);
+      else if (k == "vol_music") set.music = vol(v);
+      else if (k == "vol_effects") set.effects = vol(v);
+      else if (k == "dim") set.dim = vol(v);
+      else if (k == "hit_error") set.hitError = v != 0;
+      else if (k == "trail") set.trail = v != 0;
+      else if (k == "video") set.video = v != 0;
+      else if (k == "menu_music") set.menuMusic = v != 0;
+      else if (k == "fps") set.fps = (int)std::max(15.0, std::min(240.0, v));
     }
+    fps = set.fps;
+    ApplyAudio();
   }
   void SaveConf() {
     fs::create_directories(fs::path(confPath).parent_path());
     std::ofstream f(confPath);
-    f << "offset " << offsetMs << "\nmods " << (unsigned)(mods & ~M_AUTO) << "\n";
+    f << "offset " << offsetMs << "\nmods " << (unsigned)(mods & ~M_AUTO) << "\n"
+      << "vol_master " << set.master << "\nvol_music " << set.music << "\nvol_effects " << set.effects << "\n"
+      << "dim " << set.dim << "\nhit_error " << set.hitError << "\ntrail " << set.trail << "\nvideo " << set.video
+      << "\nmenu_music " << set.menuMusic << "\nfps " << set.fps << "\n";
+  }
+  float MusicVol() const { return set.master * set.music; }
+  float EffectVol() const { return set.master * set.effects; }
+  // Pushes the volume settings to the menu-music mixer (gameplay reads them when it starts).
+  void ApplyAudio() { preview.SetVolume(MusicVol()); }
+  bool VideoOn() const { return !noVideo && set.video; }
+  void SetMenuMusic(bool on) {
+    if (!on) preview.Stop();
+    preview.Enable(on && !noAudio);
+  }
+  // Master volume nudge (Ctrl+Up/Down, mouse wheel in play); shows the volume toast.
+  void AdjustMaster(float d) {
+    set.master = std::max(0.f, std::min(1.f, std::round((set.master + d) * 20.f) / 20.f));
+    volShownAt = NowS();
+    ApplyAudio();
+    SaveConf();
+  }
+  // Pops the next input event, handling the global volume keys (Ctrl+Up / Ctrl+Down) on the way.
+  bool Pop(InEvent& e) {
+    while (input.Pop(e)) {
+      if (e.kind == InEvent::KEY && e.ev != 3 && (e.mods & 4) && (e.key == K_UP || e.key == K_DOWN)) {
+        AdjustMaster(e.key == K_UP ? 0.05f : -0.05f);
+        continue;
+      }
+      return true;
+    }
+    return false;
   }
 
   void Resize() {
@@ -401,7 +457,23 @@ inline void DrawLogo(Frame& f, double cx, double cy, double r, double beat, bool
   });
 }
 
-inline void DrawToolbar(App& app, Frame& f, const std::string& right = "") {
+// Volume readout (Ctrl+Up/Down, mouse wheel in play), shown for a moment under the toolbar.
+inline void DrawVolumeToast(App& app, Frame& f) {
+  const double age = NowS() - app.volShownAt;
+  if (age > 1.5) return;
+  const double w = 300, x1 = f.wu - 24, x0 = x1 - w, y0 = f.UY(4), y1 = y0 + 46;
+  f.Shadow(x0, y0, x1, y1, 10, 0, 8, col::Black, 0.5f);
+  f.ShapeSolid(x0, y0, x1, y1, 10, 0, app.pal.Background4(), 0.97f);
+  f.Text(x0 + 18, (y0 + y1) / 2, "Volume", col::White, T_BOLD);
+  const double bx0 = x0 + 18 + 9 * f.CellW(), bx1 = x1 - 62, yc = (y0 + y1) / 2;
+  f.ShapeSolid(bx0, yc - 4, bx1, yc + 4, 4, 0, app.pal.Background6(), 1);
+  f.ShapeSolid(bx0, yc - 4, std::max(bx0 + 8, bx0 + (bx1 - bx0) * app.set.master), yc + 4, 4, 0, app.pal.Highlight1(), 1);
+  f.Text(x1 - 16, yc, std::to_string((int)std::lround(app.set.master * 100)) + "%", col::White, T_BOLD | T_RIGHT);
+}
+
+enum { ID_GEAR = 9100 };
+
+inline void DrawToolbar(App& app, Frame& f, const std::string& right = "", bool gear = false) {
   const double h = f.UY(3);
   f.BoxPaint(0, 0, f.wu, h, [&](double, double y) { return Paint{{8, 10, 14}, (float)(0.86 - 0.2 * y / h)}; });
   f.Box(0, h - 1, f.wu, h, app.pal.Dark3(), 0.9f);
@@ -424,6 +496,12 @@ inline void DrawToolbar(App& app, Frame& f, const std::string& right = "") {
   }
   std::string r = right.empty() ? Clock() : right + "   " + Clock();
   f.Text(f.wu - 16, h / 2, r, app.pal.Light2(), T_RIGHT);
+  if (gear) {
+    const double gx = f.wu - 16 - (Frame::TextCells(r) + 3) * f.CellW();
+    f.Text(gx, h / 2, "⚙", app.pal.Light2(), T_BOLD);
+    f.AddHot(gx - 12, 0, gx + 2 * f.CellW() + 8, h, ID_GEAR);
+  }
+  DrawVolumeToast(app, f);
 }
 
 struct FooterBtn {

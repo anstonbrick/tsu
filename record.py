@@ -143,7 +143,7 @@ def mouse_motion(r, x0, y0, x1, y1, n=40, dt=0.004):
 def main():
     scen, out = sys.argv[1], sys.argv[2]
     extra = sys.argv[3:]
-    if scen in ('select', 'scroll', 'mods', 'search', 'game', 'results'):
+    if scen in ('select', 'scroll', 'settings', 'mods', 'search', 'game', 'results'):
         extra = ['--select'] + extra
     if scen in ('browse', 'browse_dl'):
         extra = ['--browse'] + extra
@@ -187,6 +187,15 @@ def main():
         for i in range(int(os.environ.get('SCROLL_N', '30'))):
             r.send('\x1b[C'); r.wait(0.12)
         r.wait(0.5); r.snap('scrolled')
+    elif scen == 'skip':   # args: map path --auto ; checks the intro skip
+        r.wait(1.2); r.snap('before')
+        r.send('\x1b[32u'); r.wait(0.8); r.snap('after_skip')
+        r.wait(2.0); r.snap('later')
+    elif scen == 'settings':
+        r.send('\x1b[R'); r.wait(0.7); r.snap('settings')
+        r.send('\x1b[D'); r.wait(0.2); r.send('\x1b[D'); r.wait(0.2); r.send('\x1b[B'); r.send('\x1b[B'); r.wait(0.2)
+        r.send('\x1b[1;5A'); r.wait(0.4); r.snap('after_keys')
+        r.send('\x1b[27u'); r.wait(0.5); r.snap('back_in_select')
     elif scen == 'mods':
         r.send('\x1b[P'); r.wait(0.6); r.snap('mods')
         r.send('\x1b[32u'); r.wait(0.3); r.send('\x1b[C'); r.send('\x1b[32u'); r.wait(0.4); r.snap('mods_toggled')

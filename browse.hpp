@@ -255,7 +255,7 @@ inline BrowseResult BrowseScreen(App& app, bool startLocal = false) {
 
     // ── input ──
     InEvent e;
-    while (app.input.Pop(e)) {
+    while (app.Pop(e)) {
       if (e.kind == InEvent::MOUSE) {
         app.MousePx(e, app.mx, app.my);
         if (e.wheel && e.down) {

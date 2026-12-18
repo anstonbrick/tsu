@@ -307,7 +307,7 @@ inline bool ResultsScreen(App& app, const Beatmap& bm, const RunResult& r, int l
     t += dt;
     app.CheckResize();
     InEvent e;
-    while (app.input.Pop(e)) {
+    while (app.Pop(e)) {
       if (e.kind == InEvent::MOUSE) {
         app.MousePx(e, app.mx, app.my);
         if (!e.motion && !e.wheel && e.down && e.btn == 0) {

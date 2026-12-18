@@ -6,10 +6,10 @@
 
 // Bits: 0 = Z, 1 = X, 2 = left mouse, 3 = right mouse. `gt` is the game time (ms) of the event.
 // Returns true if the event was a gameplay input (and was applied). Caller holds sim.mu.
-inline bool ApplyGameInput(Sim& sim, const Layout& L, const InEvent& e, double gt, bool kitty, double* releaseAt) {
+inline bool ApplyGameInput(Sim& sim, const Layout& L, const InEvent& e, double gt, bool kitty, double* releaseAt, bool lockCursor = false) {
   if (e.kind == InEvent::MOUSE) {
     Vec2 ph = L.pixelMouse ? Vec2{e.x - 0.5, e.y - 0.5} : Vec2{(e.x - 0.5) * L.cw, (e.y - 0.5) * L.ch};
-    sim.SetCursor(gt, L.FromPhys(ph));
+    if (!lockCursor) sim.SetCursor(gt, L.FromPhys(ph));  // Autopilot: the game moves the cursor
     if (!e.motion && !e.wheel && (e.btn == 0 || e.btn == 2)) sim.SetKey(gt, e.btn == 0 ? 2 : 3, e.down);
     return true;
   }

@@ -88,6 +88,9 @@ class Sim {
   bool anyMiss() const { return stats_.nMiss > 0; }
   void SetSound(SoundFn f) { sound_ = std::move(f); }
   void SetNoFail(bool nf) { noFail_ = nf; }
+  // 1 = Sudden Death (any combo break fails), 2 = Perfect (anything but a 300 fails)
+  void SetFailMode(int m) { failMode_ = m; }
+  void SetSpunOut(bool on) { spunOut_ = on; }
   bool Failed() const { return failed_; }
   double FailTime() const { return failTime_; }
   double DrainRate() const { return drain_; }
@@ -187,6 +190,10 @@ class Sim {
   }
   double MissHp() const { return DR(bm_.hp, -0.03, -0.125, -0.2); }        // circle / spinner miss
   double TickMissHp() const { return DR(bm_.hp, -0.02, -0.075, -0.14); }   // slider part miss
+  // Sudden Death / Perfect: a combo break (or, for Perfect, any imperfect hit) ends the run.
+  void StrictFail(double t) {
+    if (failMode_ && !failed_) { failed_ = true; failTime_ = t; }
+  }
   void AddHp(double d, double t) {
     stats_.hp = std::max(0.0, std::min(1.0, stats_.hp + d));
     if (stats_.hp <= 0 && !noFail_ && !failed_) { failed_ = true; failTime_ = t; }
@@ -278,6 +285,7 @@ class Sim {
       if (r > 0) { S.combo++; S.maxCombo = std::max(S.maxCombo, S.combo); }
       else S.combo = 0;
     }
+    if (r == 0 || (failMode_ == 2 && r < 300)) StrictFail(t);
     if (objs_[i].kind != HitObject::Slider) {  // sliders are judged through their parts (head / ticks / repeats / tail)
       ComboNote(i, r == 300 ? 2 : r == 100 ? 1 : 0);
       AddHp((r == 300 ? 0.03 : r == 100 ? 0.011 : r == 50 ? 0.002 : MissHp()) + ComboBonus(i, r > 0), t);
@@ -299,11 +307,13 @@ class Sim {
       AddHp(0.02, t);
       Sound(i, SoundEvt::Edge, 0, t);
       popups_.push_back({t, objs_[i].pos, r});
+      if (failMode_ == 2 && r < 300) StrictFail(t);
     } else {
       stats_.combo = 0;
       ComboNote(i, 1);
       AddHp(TickMissHp(), t);
       popups_.push_back({t, objs_[i].pos, 0});
+      StrictFail(t);
     }
   }
 
@@ -371,6 +381,7 @@ class Sim {
           stats_.combo = 0;
           ComboNote(i, 1);
           AddHp(TickMissHp(), ev.time);
+          StrictFail(ev.time);
         }
         s.nextEv++;
       }
@@ -380,6 +391,7 @@ class Sim {
         Apply(i, r, o.endTime, false);
       }
     } else {  // spinner
+      if (spunOut_ && t >= o.time) s.rot = std::max(s.rot, SpinnerRequired(o) * std::min(1.0, (t - o.time) / std::max(1.0, o.duration)) * 1.02);
       if (t >= o.endTime) {
         double ratio = s.rot / SpinnerRequired(o);
         int r = ratio >= 1 ? J_300 : ratio >= 0.9 ? J_100 : ratio >= 0.75 ? J_50 : J_MISS;
@@ -408,7 +420,8 @@ class Sim {
   std::vector<std::pair<double, double>> noDrain_;
   std::vector<char> lastInCombo_;
   int comboRes_ = 2;
-  bool noFail_ = false, failed_ = false;
+  bool noFail_ = false, failed_ = false, spunOut_ = false;
+  int failMode_ = 0;
 };
 
 // ───────────────────────── autopilot ─────────────────────────
@@ -427,6 +440,15 @@ class Autopilot {
         bool w = want & (1 << b), h = sim.mask() & (1 << b);
         if (w != h) sim.SetKey(t, b, w);
       }
+      last_ = t;
+    }
+  }
+
+  // Cursor only (the Autopilot mod): the player supplies the keys.
+  void DriveCursor(Sim& sim, double upTo) {
+    if (last_ < -1e8) last_ = upTo - 1;
+    for (double t = last_ + 1; t <= upTo; t += 1.0) {
+      sim.SetCursor(t, PosAt(t));
       last_ = t;
     }
   }
@@ -479,4 +501,36 @@ class Autopilot {
   const Beatmap& bm_;
   double last_;
   size_t idx_ = 0;
+};
+
+// ───────────────────────── relax ─────────────────────────
+// The Relax mod: the player aims, the keys press themselves. A key is held from an object's start time while the
+// cursor is on it (sliders and spinners: until they end), so every hit lands at 0 ms.
+class Relax {
+ public:
+  void Drive(Sim& sim, double upTo) {
+    if (last_ < -1e8) last_ = upTo - 1;
+    const auto& O = sim.objs();
+    const double R = sim.map().radius;
+    for (double t = last_ + 1; t <= upTo; t += 1.0) {
+      bool want = false;
+      for (size_t i = sim.FirstAlive(); i < O.size() && O[i].time <= t; i++) {
+        const HitObject& o = O[i];
+        const ObjState& s = sim.state(i);
+        if (s.done) continue;
+        if (o.kind == HitObject::Spinner) { if (t <= o.endTime) want = true; }
+        else if (o.kind == HitObject::Slider) {
+          if (t <= o.endTime && (s.headResolved || Dist(sim.cursor(), o.pos) <= R)) want = true;
+        } else if (t <= o.time + 60 && Dist(sim.cursor(), o.pos) <= R) want = true;
+      }
+      const bool held = sim.mask() & 3;
+      if (want && !held) { sim.SetKey(t, bit_, true); bit_ ^= 1; }
+      else if (!want && held) { sim.SetKey(t, 0, false); sim.SetKey(t, 1, false); }
+      last_ = t;
+    }
+  }
+
+ private:
+  double last_ = -1e9;
+  int bit_ = 0;
 };

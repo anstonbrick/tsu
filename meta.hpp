@@ -53,27 +53,59 @@ inline double StarRating(const Beatmap& bm, double rate = 1.0) {
 }
 
 // ── mods ──
-enum Mod : unsigned { M_NF = 1, M_EZ = 2, M_HD = 4, M_HR = 8, M_AUTO = 16, M_DT = 32, M_HT = 64 };
+enum Mod : unsigned {
+  M_NF = 1, M_EZ = 2, M_HD = 4, M_HR = 8, M_AUTO = 16, M_DT = 32, M_HT = 64,
+  M_SD = 128, M_PF = 256, M_NC = 512, M_DC = 1024, M_FL = 2048, M_RX = 4096, M_AP = 8192, M_SO = 16384
+};
 struct ModInfo {
   unsigned bit;
   const char* acr;
   const char* name;
   const char* desc;
   double mult;
+  int col;  // mod-select column: 0 difficulty reduction, 1 difficulty increase, 2 automation
 };
 inline const ModInfo* ModList(int& n) {
   static const ModInfo m[] = {
-      {M_EZ, "EZ", "Easy", "Larger circles, more forgiving timing and slower approach.", 0.5},
-      {M_NF, "NF", "No Fail", "You can't fail, no matter what.", 0.5},
-      {M_HT, "HT", "Half Time", "Less zoom... the song plays at 0.75x speed.", 0.3},
-      {M_HD, "HD", "Hidden", "Play with fading circles.", 1.06},
-      {M_HR, "HR", "Hard Rock", "Everything just got a bit harder... and upside down.", 1.06},
-      {M_DT, "DT", "Double Time", "Zoom zoom... the song plays at 1.5x speed.", 1.12},
-      {M_AUTO, "AT", "Autoplay", "Watch a perfect automated play through the song.", 1.0}};
-  n = 7;
+      {M_EZ, "EZ", "Easy", "Larger circles, more forgiving timing and slower approach.", 0.5, 0},
+      {M_NF, "NF", "No Fail", "You can't fail, no matter what.", 0.5, 0},
+      {M_HT, "HT", "Half Time", "Less zoom... the song plays at 0.75x speed.", 0.3, 0},
+      {M_DC, "DC", "Daycore", "Half time, with the pitch dropping too.", 0.3, 0},
+      {M_HD, "HD", "Hidden", "Play with fading circles.", 1.06, 1},
+      {M_HR, "HR", "Hard Rock", "Everything just got a bit harder... and upside down.", 1.06, 1},
+      {M_SD, "SD", "Sudden Death", "Miss and fail.", 1.0, 1},
+      {M_PF, "PF", "Perfect", "SS or quit.", 1.0, 1},
+      {M_DT, "DT", "Double Time", "Zoom zoom... the song plays at 1.5x speed.", 1.12, 1},
+      {M_NC, "NC", "Nightcore", "Uguuuuuuuu... faster, higher pitched.", 1.12, 1},
+      {M_FL, "FL", "Flashlight", "Restricted view area around the cursor.", 1.12, 1},
+      {M_RX, "RX", "Relax", "You don't need to click. Give your clicking/tapping fingers a break.", 0.1, 2},
+      {M_AP, "AP", "Autopilot", "Automatic cursor movement - just follow the rhythm.", 0.1, 2},
+      {M_SO, "SO", "Spun Out", "Spinners will be automatically completed.", 0.9, 2},
+      {M_AUTO, "AT", "Autoplay", "Watch a perfect automated play through the song.", 1.0, 2}};
+  n = 15;
   return m;
 }
-inline double ModRate(unsigned mods) { return (mods & M_DT) ? 1.5 : (mods & M_HT) ? 0.75 : 1.0; }
+inline double ModRate(unsigned mods) { return (mods & (M_DT | M_NC)) ? 1.5 : (mods & (M_HT | M_DC)) ? 0.75 : 1.0; }
+inline bool ModPitch(unsigned mods) { return mods & (M_NC | M_DC); }  // speed change shifts the pitch too
+// Mods that can't be active together with `bit` (cleared when `bit` is switched on).
+inline unsigned ModConflicts(unsigned bit) {
+  switch (bit) {
+    case M_EZ: return M_HR;
+    case M_HR: return M_EZ;
+    case M_DT: return M_HT | M_DC | M_NC;
+    case M_NC: return M_HT | M_DC | M_DT;
+    case M_HT: return M_DT | M_NC | M_DC;
+    case M_DC: return M_DT | M_NC | M_HT;
+    case M_NF: return M_SD | M_PF;
+    case M_SD: return M_PF | M_NF;
+    case M_PF: return M_SD | M_NF;
+    case M_RX: return M_AP | M_AUTO;
+    case M_AP: return M_RX | M_SO | M_AUTO;
+    case M_SO: return M_AP | M_AUTO;
+    case M_AUTO: return M_RX | M_AP | M_SO | M_SD | M_PF;
+  }
+  return 0;
+}
 inline double ModMultiplier(unsigned mods) {
   int n;
   const ModInfo* m = ModList(n);

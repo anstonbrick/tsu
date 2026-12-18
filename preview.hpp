@@ -105,6 +105,7 @@ class PreviewMixer {
     quit_ = false;
     songMs_ = -1;
   }
+  void SetVolume(float v) { vol_ = v; }
   // Absolute song position (ms) of what is audible right now, or -1.
   double SongMs() const { return songMs_; }
   // Wall-clock time of the first non-silent write after the latest Play (for latency logging); 0 if none yet.
@@ -184,7 +185,7 @@ class PreviewMixer {
           }
         } else idle = 0;
       }
-      constexpr float master = 0.6f;
+      const float master = 0.6f * vol_;
       for (int i = 0; i < CH * 2; i++) out[i] = (int16_t)std::max(-32768.f, std::min(32767.f, mix[i] * master));
       if (audible && wasSilent) firstSound_ = NowS();
       wasSilent = !audible;
@@ -214,6 +215,7 @@ class PreviewMixer {
   std::thread th_;
   bool quit_ = false, exited_ = false;
   std::atomic<double> songMs_{-1}, firstSound_{0};
+  std::atomic<float> vol_{1.f};
 };
 
 class Preview {
@@ -228,6 +230,7 @@ class Preview {
     if (th_.joinable()) th_.join();
   }
   void Enable(bool e) { enabled_ = e; }
+  bool Enabled() const { return enabled_; }
 
   // Ask for this beatmap's song. Same audio file as what's playing (another difficulty) = no change.
   void Request(const Beatmap& bm) {
@@ -263,6 +266,7 @@ class Preview {
     cv_.notify_all();
     mixer_.Close();
   }
+  void SetVolume(float v) { mixer_.SetVolume(v); }
   // Absolute position in the song (ms), or -1 when nothing is playing.
   double SongMs() const { return mixer_.SongMs(); }
 

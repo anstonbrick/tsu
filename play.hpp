@@ -15,7 +15,12 @@ struct PlayOpts {
   VideoBg* video = nullptr;
   double pixAspect = 1;
   double mult = 1;
-  double bgDim = 0.2;
+  double bgDim = 0.2;  // picture brightness (1 - the dim setting)
+  bool showHitErr = true;
+  mutable double flRadius = 0;  // Flashlight: smoothed radius
+  bool skipAvail = false;       // "Space: skip" button (intro, or the outro once every object is done)
+  bool skipIsOutro = false;
+  float retryProgress = 0;      // quick retry: 0..1 while the key is held
   const std::vector<online::LiveRow>* live = nullptr;  // multiplayer scoreboard (null in solo play)
 };
 
@@ -90,6 +95,11 @@ inline void DrawPlay(Frame& f, const Sim& sim, double t, const PlayOpts& po, con
   if (po.bg) f.Backdrop(*po.bg, (float)po.bgDim, {9, 10, 16}, {9, 10, 16});
   else f.Fill({9, 10, 16});
   if (po.video) po.video->Blend(cv, t, (float)po.bgDim, po.pixAspect);
+  // break period (lazer: breaks of 650 ms or more get an overlay with the remaining time and your stats)
+  const std::pair<double, double>* brk = nullptr;
+  for (auto& b : bm.breaks)
+    if (b.second - b.first >= 650 && t >= b.first && t <= b.second - 500) brk = &b;
+  if (brk) cv.Rect(0, 0, cv.W * cv.pw, cv.H * cv.ph, {0, 0, 0}, 0.30f);
 
   auto cellOf = [&](Vec2 ph, int& cx, int& cy) { cx = (int)std::floor(ph.x / L.cw); cy = (int)std::floor(ph.y / L.ch); };
   size_t lo = sim.FirstAlive(), hi = lo;
@@ -196,6 +206,26 @@ inline void DrawPlay(Frame& f, const Sim& sim, double t, const PlayOpts& po, con
     }
   }
 
+  // Flashlight: everything outside a soft circle around the cursor goes dark; the circle shrinks as the combo grows
+  if (po.mods & M_FL) {
+    const int combo = sim.stats().combo;
+    const double target = (combo >= 200 ? 0.625 : combo >= 100 ? 0.8125 : 1.0) * 180.0 * L.scale;
+    if (po.flRadius <= 0) po.flRadius = target;
+    po.flRadius += (target - po.flRadius) * 0.12;
+    const Vec2 C = L.ToPhys(sim.cursor());
+    const double r0 = po.flRadius, band = r0 * 0.28;
+    for (int y = 0; y < cv.H; y++) {
+      const double dy = (y + 0.5) * cv.ph - C.y;
+      for (int x = 0; x < cv.W; x++) {
+        const double dx = (x + 0.5) * cv.pw - C.x, d = std::sqrt(dx * dx + dy * dy);
+        if (d <= r0 - band) continue;
+        const float k = (float)Clamp01((d - (r0 - band)) / (2 * band)) * 0.94f;
+        RGB& p = cv.px[(size_t)y * cv.W + x];
+        p = Mix(p, RGB{0, 0, 0}, k);
+      }
+    }
+  }
+
   // cursor (trail + ring + dot)
   {
     if (trail)
@@ -258,7 +288,7 @@ inline void DrawPlay(Frame& f, const Sim& sim, double t, const PlayOpts& po, con
     cv.Rect(6 * cw, y, 6 * cw + (cols - 12) * cw * Clamp01(t / total), y + 3, {255, 255, 255}, 0.9f);
   }
   // hit-error meter (bottom centre)
-  {
+  if (po.showHitErr) {
     const double range = bm.w50 + 12;
     const double half = std::min(0.17 * cols, 34.0) * cw, cx = cols * cw / 2, cyp = (rows - 4.5) * ch, hh = ch * 0.45;
     auto X = [&](double ms) { return cx + std::max(-range, std::min(range, ms)) / range * half; };
@@ -322,6 +352,38 @@ inline void DrawPlay(Frame& f, const Sim& sim, double t, const PlayOpts& po, con
     float k = Clamp01(1.2 - age / 450.0);
     RGB c = JudgeColour(p.kind) * (0.45f + 0.55f * k);
     f.TextCell(cx, cy - 1, p.kind == 0 ? "x" : std::to_string(p.kind), c, T_BOLD | T_CENTER);
+  }
+
+  if (brk) {
+    const int mid = rows / 2 - 4, ccx = cols / 2;
+    const double left = std::max(0.0, brk->second - 500 - t), span = std::max(1.0, brk->second - 500 - brk->first);
+    const double bx0 = (ccx - 14) * cw, bx1 = (ccx + 14) * cw, by = (mid + 3) * ch + ch * 0.5;
+    cv.Rect(bx0 - 8, mid * ch - 6, bx1 + 8, (mid + 9) * ch + 6, {0, 0, 0}, 0.45f);
+    cv.Rect(bx0, by, bx1, by + 4, {255, 255, 255}, 0.18f);
+    cv.Rect(bx0, by, bx0 + (bx1 - bx0) * Clamp01(left / span), by + 4, {255, 255, 255}, 0.9f);
+    f.TextCell(ccx, mid, "BREAK", col::Yellow, T_BOLD | T_CENTER);
+    char b[48];
+    snprintf(b, sizeof b, "%.0f s", std::ceil(left / 1000.0));
+    f.TextCell(ccx, mid + 1, b, white, T_BOLD | T_CENTER);
+    snprintf(b, sizeof b, "Accuracy  %.2f%%", sim.stats().Accuracy() * 100);
+    f.TextCell(ccx, mid + 5, b, {200, 205, 220}, T_CENTER);
+    snprintf(b, sizeof b, "Rank  %s", sim.stats().Rank(sim.anyMiss()));
+    f.TextCell(ccx, mid + 6, b, {200, 205, 220}, T_CENTER);
+    snprintf(b, sizeof b, "Max combo  %dx", sim.stats().maxCombo);
+    f.TextCell(ccx, mid + 7, b, {200, 205, 220}, T_CENTER);
+  }
+  if (po.skipAvail) {
+    const int w = 22, cx0 = cols - 2 - w, row0 = rows - 11;
+    cv.Rect(cx0 * cw, row0 * ch + 2, (cx0 + w) * cw, (row0 + 2) * ch - 2, {255, 255, 255}, 0.16f);
+    cv.Rect(cx0 * cw, row0 * ch + 2, cx0 * cw + 4, (row0 + 2) * ch - 2, col::Pink, 1);
+    f.TextCell(cx0 + w / 2, row0, po.skipIsOutro ? "Space  continue" : "Space  skip intro", white, T_BOLD | T_CENTER);
+    f.AddHot(cx0 * cw / f.u, row0 * ch / f.u, (cx0 + w) * cw / f.u, (row0 + 2) * ch / f.u, 20);
+  }
+  if (po.retryProgress > 0) {
+    const int ccx = cols / 2, row0 = rows / 2;
+    cv.Rect((ccx - 10) * cw, row0 * ch + ch * 0.3, (ccx + 10) * cw, row0 * ch + ch * 0.8, {0, 0, 0}, 0.5f);
+    cv.Rect((ccx - 10) * cw, row0 * ch + ch * 0.3, (ccx - 10 + 20 * po.retryProgress) * cw, row0 * ch + ch * 0.8, col::Yellow, 0.95f);
+    f.TextCell(ccx, row0 - 1, "hold to retry", col::Yellow, T_BOLD | T_CENTER);
   }
 
   // multiplayer scoreboard, right edge under the accuracy readout

@@ -2,6 +2,7 @@
 // to slide it left and reveal the Play / Edit / Browse / Exit strip, Play -> Solo opens song select.
 #pragma once
 #include "multi.hpp"
+#include "settings.hpp"
 
 enum class MenuResult { Play, Exit };
 
@@ -31,6 +32,16 @@ inline MenuResult MainMenu(App& app) {
     app.lastFrame = 0;
     return mo == MultiOut::Quit ? 2 : 0;
   };
+  // 5 = settings
+  auto openSettings = [&]() -> int {
+    const Beatmap* cur = app.maps.empty() ? nullptr : &app.maps[std::min<int>(g_selMem.mapIdx, (int)app.maps.size() - 1)].bm;
+    const bool quit = SettingsScreen(app, cur);
+    app.input.SetFast(nullptr);
+    app.input.Clear();
+    app.pres.Invalidate();
+    app.lastFrame = 0;
+    return quit ? 2 : 0;
+  };
   // 3 = the user asked for the beatmap browser
   auto browse = [&]() -> int {
     BrowseResult br = BrowseScreen(app);
@@ -46,7 +57,7 @@ inline MenuResult MainMenu(App& app) {
       "Tip: type to search in song select — artist, title, mapper, tags or difficulty name.",
       "Tip: F1 opens mod select. Easy, Hard Rock, Hidden and Autoplay are available.",
       "Tip: Z and X are your keys. With a kitty terminal, key releases are tracked for sliders.",
-      "Tip: if hit sounds feel late, nudge the visual offset in song select > Options (F3).",
+      "Tip: Options (the gear, or O) has volume, background dim and the audio offset. Ctrl+Up/Down changes the volume anywhere.",
       "Tip: your pointer position is read in real window pixels — no cell snapping.",
   };
   app.input.SetFast(nullptr);
@@ -72,13 +83,14 @@ inline MenuResult MainMenu(App& app) {
         case ID_EXIT: return 2;
         case ID_SOLO: return 1;
         case ID_MULTI: return 4;
+        case ID_GEAR: return 5;
         case ID_BACKBTN: st = st == St::Play ? St::Top : St::Initial; break;
         default: break;
       }
       return 0;
     };
     InEvent e;
-    while (app.input.Pop(e)) {
+    while (app.Pop(e)) {
       if (e.kind == InEvent::MOUSE) {
         app.MousePx(e, app.mx, app.my);
         if (!e.motion && !e.wheel && e.down && e.btn == 0) {
@@ -86,6 +98,7 @@ inline MenuResult MainMenu(App& app) {
           int r = id > 0 ? activate(id) : 0;
           if (r == 3) r = browse();
           if (r == 4) r = multi();
+          if (r == 5) r = openSettings();
           if (r == 1) return MenuResult::Play;
           if (r == 2) return MenuResult::Exit;
         }
@@ -102,6 +115,7 @@ inline MenuResult MainMenu(App& app) {
         if (k == K_ENTER || k == 'p' || k == 'P') st = St::Play;
         else if (k == 'e' || k == 'E') r = activate(ID_EDIT);
         else if (k == 'b' || k == 'B') r = activate(ID_BROWSE);
+        else if (k == 'o' || k == 'O' || k == K_F3) r = 5;
         else if (k == 'q' || k == 'Q') return MenuResult::Exit;
         else if (k == K_ESC) st = St::Initial;
       } else if (st == St::Play) {
@@ -111,6 +125,7 @@ inline MenuResult MainMenu(App& app) {
       }
       if (r == 3) r = browse();
       if (r == 4) r = multi();
+      if (r == 5) r = openSettings();
       if (r == 1) return MenuResult::Play;
       if (r == 2) return MenuResult::Exit;
     }
@@ -187,7 +202,7 @@ inline MenuResult MainMenu(App& app) {
         f.AddHot(-30, y0, 122, f.hu, ID_BACKBTN);
       }
     }
-    DrawToolbar(app, f, "guest");
+    DrawToolbar(app, f, "guest", true);
     if (toastT > 0) {
       const double w = (Frame::TextCells(toast) + 8) * f.CellW(), x = f.wu / 2 - w / 2, y = f.hu - 120;
       f.Shadow(x, y - 20, x + w, y + 20, 10, 0, 8, col::Black, 0.5f);

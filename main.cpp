@@ -28,6 +28,7 @@ struct Session {
   bool kitty;
   std::atomic<bool> paused{false};
   double releaseAt[2] = {-1, -1};  // key-release emulation when the terminal can't report releases
+  bool lockCursor = false;         // Autopilot moves the cursor itself
 };
 static std::mutex g_sessMu;
 static Session* g_sess = nullptr;
@@ -52,7 +53,7 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
   const Beatmap bm = ApplyMods(orig, mods);
   const double rate = ModRate(mods);  // DT / HT: the song is time-stretched and the clock reports song time
   std::vector<int16_t> music;
-  if (!LoadPcm(bm.dir + "/" + bm.audioFile, music, rate)) {
+  if (!LoadPcm(bm.dir + "/" + bm.audioFile, music, rate, ModPitch(mods))) {
     Loading(app, bm, "couldn't decode audio: " + bm.audioFile);
     usleep(1500000);
     return res;
@@ -67,7 +68,7 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
       snprintf(b, sizeof b, "starting in %d …  (Esc to leave)", (int)std::ceil(left));
       Loading(app, orig, b);
       InEvent ev;
-      while (app.input.Pop(ev))
+      while (app.Pop(ev))
         if (ev.kind == InEvent::KEY && ev.ev != 3 && ev.key == K_ESC) {
           res.out = Outcome::Quit;
           mc->report(Stats{}, true);
@@ -78,17 +79,24 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
   }
   const double lead = std::max(2000.0, (bm.preempt + 600 - bm.objs[0].time) / rate);
   Audio audio;
+  audio.SetMusicGain(0.55f * app.MusicVol());
+  audio.SetEffectGain(app.EffectVol());
+  float appliedMaster = app.set.master;
   audio.SetOffsetMs(app.offsetMs);
   audio.SetRate(rate);
   audio.Start(std::move(music), lead, {}, !app.noAudio);
 
   Sim sim(bm);
   Autopilot ap(bm);
+  Relax relax;
   sim.SetNoFail((mods & M_NF) || autoplay || mc);  // multiplayer: everybody finishes
+  if (!mc) sim.SetFailMode((mods & M_PF) ? 2 : (mods & M_SD) ? 1 : 0);
+  sim.SetSpunOut(mods & M_SO);
   sim.SetSound([&](const SoundEvt& e) { hs.Play(audio, e); });
 
   app.Resize();
   Session sess{&sim, &audio, &app.L, autoplay, app.caps.kittyKeys};
+  sess.lockCursor = mods & M_AP;
   {
     std::lock_guard<std::mutex> g(g_sessMu);
     g_sess = &sess;
@@ -106,7 +114,7 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
     if (s->autoplay) return true;
     double gt = s->audio->TimeMs(e.t);
     std::lock_guard<std::mutex> sl(s->sim->mu);
-    return ApplyGameInput(*s->sim, *s->L, e, gt, s->kitty, s->releaseAt);
+    return ApplyGameInput(*s->sim, *s->L, e, gt, s->kitty, s->releaseAt, s->lockCursor);
   });
 
   PlayOpts po;
@@ -115,17 +123,24 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
   po.offsetMs = app.offsetMs;
   po.mult = ModMultiplier(mods);
   po.bg = &app.Backdrop(orig);
+  po.bgDim = 1.0 - app.set.dim;
+  po.showHitErr = app.set.hitError;
   std::vector<online::LiveRow> live;
   double lastReport = 0;
   if (mc) po.live = &live;
   VideoBg video;
-  if (!orig.videoFile.empty() && !app.noVideo && video.Open(orig.dir + "/" + orig.videoFile, orig.videoOffset)) po.video = &video;
+  if (!orig.videoFile.empty() && app.VideoOn() && video.Open(orig.dir + "/" + orig.videoFile, orig.videoOffset)) po.video = &video;
   po.pixAspect = app.SubPixelAspect();
   std::deque<Vec2> trail;
   std::vector<Vec2> trailv;
   std::vector<Hot> lastHot;
   double lastU = 1;
   int pauseSel = 0, hover = -1;
+
+  // skip intro: lazer starts gameplay max(2 s, approach time) before the first object and skips to 1 s ahead of that
+  const double skipTarget = bm.objs[0].time - std::max(2000.0, bm.preempt) - 1000;
+  const bool kittyKeys = app.caps.kittyKeys;
+  double retryHeld = 0, retryLast = 0;  // quick retry: hold ` for half a second
 
   const double frameDur = 1.0 / app.fps;
   double next = NowS();
@@ -150,19 +165,36 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
       po.pixAspect = app.SubPixelAspect();
     }
     InEvent e;
-    while (app.input.Pop(e)) {
+    while (app.Pop(e)) {
       if (e.kind == InEvent::MOUSE) {
         app.MousePx(e, app.mx, app.my);
+        if (e.wheel && e.down) app.AdjustMaster((e.btn & 1) ? -0.05f : 0.05f);  // wheel = volume, like lazer
         if (paused && !e.motion && !e.wheel && e.down && e.btn == 0) {
           int id = HitTestHot(lastHot, lastU, app.mx, app.my);
           if (id == 10 && !failed) setPause(false);
           else if (id == 11) { res.out = Outcome::Retry; goto done; }
           else if (id == 12) { res.out = Outcome::Quit; goto done; }
+        } else if (!paused && !failed && !mc && !e.motion && !e.wheel && e.down && e.btn == 0 &&
+                   HitTestHot(lastHot, lastU, app.mx, app.my) == 20) {  // the on-screen skip button
+          const double now = audio.TimeMs(NowS());
+          if (now < skipTarget) audio.SeekBy(skipTarget - now);
+          else { std::lock_guard<std::mutex> sl(sim.mu); if (sim.AllDone()) { res.out = Outcome::Finished; goto done; } }
         }
+        continue;
+      }
+      if (e.key == '`' && !mc && !paused) {  // quick retry: hold the key
+        if (e.ev == 3) retryHeld = 0;
+        else { if (retryHeld == 0) retryHeld = NowS(); retryLast = NowS(); }
         continue;
       }
       if (e.ev == 3) continue;
       if ((e.mods & 4) && e.key == 'c') { res.out = Outcome::Quit; goto done; }
+      if (e.key == K_SPACE && !paused && !failed && !mc) {
+        const double now = audio.TimeMs(NowS());
+        if (now < skipTarget) audio.SeekBy(skipTarget - now);
+        else { std::lock_guard<std::mutex> sl(sim.mu); if (sim.AllDone()) { res.out = Outcome::Finished; goto done; } }
+        continue;
+      }
       if (e.key == K_ESC) {
         if (mc) { res.out = Outcome::Quit; goto done; }  // no pausing in multiplayer: Esc forfeits
         if (failed) { res.out = Outcome::Quit; goto done; }
@@ -178,12 +210,28 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
         else if (e.key == 'r' || e.key == 'R') { res.out = Outcome::Retry; goto done; }
       }
     }
+    if (app.set.master != appliedMaster) {  // volume changed (Ctrl+Up/Down, wheel)
+      appliedMaster = app.set.master;
+      audio.SetMusicGain(0.55f * app.MusicVol());
+      audio.SetEffectGain(app.EffectVol());
+    }
+    if (retryHeld > 0) {
+      if (!kittyKeys && NowS() - retryLast > 0.3) retryHeld = 0;  // no key releases: repeats stopped = let go
+      else if (NowS() - retryHeld >= 0.5) { res.out = Outcome::Retry; goto done; }
+    }
     bool needFreeze = false;
     {
       const double gt = audio.TimeMs(NowS());
       std::lock_guard<std::mutex> sl(sim.mu);
+      po.skipAvail = !paused && !failed && !mc && (gt < skipTarget || (sim.AllDone() && gt < endT));
+      po.skipIsOutro = gt >= skipTarget;
+      po.retryProgress = retryHeld > 0 ? (float)std::min(1.0, (NowS() - retryHeld) / 0.5) : 0.f;
       if (!paused) {
         if (autoplay) ap.Drive(sim, gt);
+        else {
+          if (mods & M_AP) ap.DriveCursor(sim, gt);
+          if (mods & M_RX) relax.Drive(sim, gt);
+        }
         for (int b = 0; b < 2; b++)
           if (sess.releaseAt[b] > 0 && gt >= sess.releaseAt[b]) { sim.SetKey(gt, b, false); sess.releaseAt[b] = -1; }
         sim.Advance(gt);
@@ -198,7 +246,8 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
       if (mc) live = mc->board();
       trailv.assign(trail.begin(), trail.end());
       Frame f(app.cv, *app.scr, app.avg, app.L);
-      DrawPlay(f, sim, gt, po, &trailv);
+      DrawPlay(f, sim, gt, po, app.set.trail ? &trailv : nullptr);
+      DrawVolumeToast(app, f);
       if (paused) {
         char b[96];
         snprintf(b, sizeof b, "%s [%s]", bm.title.c_str(), bm.version.c_str());
@@ -243,7 +292,8 @@ static int Dump(const std::string& mapPath, double tms, int cols, int rows, doub
   Beatmap bm;
   std::string err;
   if (!LoadBeatmap(mapPath, bm, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
-  bm = ApplyMods(bm, 0);
+  const unsigned dmods = getenv("MODS") ? (unsigned)atoi(getenv("MODS")) : 0;  // e.g. MODS=2048 for Flashlight
+  bm = ApplyMods(bm, dmods);
   Layout L;
   L.cols = cols; L.rows = rows; L.cw = cw; L.ch = ch;
   L.hudTop = 3; L.hudBottom = 3;
@@ -257,6 +307,7 @@ static int Dump(const std::string& mapPath, double tms, int cols, int rows, doub
   std::vector<RGB> avg;
   PlayOpts po;
   po.autoplay = true;
+  po.mods = dmods;
   Img bg;
   if (!bm.bgFile.empty() && LoadImg(bm.dir + "/" + bm.bgFile, cv.W, cv.H, bg, 1, (L.ch / 3.0) / (L.cw / 2.0))) po.bg = &bg;
   Frame f(cv, scr, avg, L);
@@ -398,7 +449,7 @@ int main(int argc, char** argv) {
   }
   app.Resize();
   app.input.Start();
-  app.preview.Enable(!app.noAudio);
+  app.SetMenuMusic(app.set.menuMusic);
   if (autoFlag) app.mods |= M_AUTO;
 
   bool direct = false;

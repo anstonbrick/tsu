@@ -20,11 +20,17 @@
 
 // Decode any audio file to 48 kHz stereo s16 via ffmpeg.
 // `tempo` != 1 time-stretches without changing pitch (DT / HT); atempo accepts 0.5..2.
-inline bool LoadPcm(const std::string& path, std::vector<int16_t>& out, double tempo = 1.0) {
+// `pitch` (Nightcore / Daycore): speed the audio up or down with its pitch instead of time-stretching it.
+inline bool LoadPcm(const std::string& path, std::vector<int16_t>& out, double tempo = 1.0, bool pitch = false) {
   std::string cmd = "ffmpeg -v error -nostdin -i '";
   for (char c : path) { if (c == '\'') cmd += "'\\''"; else cmd += c; }
   cmd += "' ";
-  if (tempo != 1.0) { char b[64]; snprintf(b, sizeof b, "-af atempo=%.4f ", tempo); cmd += b; }
+  if (tempo != 1.0) {
+    char b[96];
+    if (pitch) snprintf(b, sizeof b, "-af aresample=48000,asetrate=%d,aresample=48000 ", (int)std::lround(48000 * tempo));
+    else snprintf(b, sizeof b, "-af atempo=%.4f ", tempo);
+    cmd += b;
+  }
   cmd += "-f s16le -ac 2 -ar 48000 - 2>/dev/null";
   FILE* p = popen(cmd.c_str(), "r");
   if (!p) return false;
@@ -112,6 +118,20 @@ class Audio {
   // Gameplay clock rate (DT 1.5 / HT 0.75): TimeMs() reports song-time ms; the PCM must be time-stretched to match.
   void SetRate(double r) { rate_ = r; }
   void SetMusicGain(float g) { musicGain_ = g; }
+  void SetEffectGain(float g) { effectGain_ = g; }
+
+  // Jump `songDeltaMs` of song time forward (or back) while playing — used by "skip intro".
+  void SeekBy(double songDeltaMs) {
+    const bool wasPaused = paused_;
+    const int done0 = flushDone_;
+    if (!wasPaused) Pause(true);  // freezes the clock and has the mixer thread drop its queued audio
+    for (int i = 0; i < 100 && flushDone_ == done0; i++) usleep(2000);
+    const double r = rate_ > 0 ? rate_ : 1.0;
+    frames_ += (long)std::lround(songDeltaMs / r * 48.0);
+    frozen_ = frozen_ + songDeltaMs;
+    if (!dev_) wall0_ = wall0_ - songDeltaMs / r / 1000.0;  // silent clock
+    if (!wasPaused) Pause(false);
+  }
 
   // Game time (ms) at wall-clock time `wall` (NowS()).
   double TimeMs(double wall) const {
@@ -155,11 +175,14 @@ class Audio {
     double nextWall = NowS();
     while (!stop_) {
       if (paused_) {
-        if (flushReq_.exchange(false) && dev_) {
-          int err;
-          pa_usec_t lat = pa_simple_get_latency(dev_, &err);
-          pa_simple_flush(dev_, &err);
-          frames_ = std::max(0L, frames_.load() - (long)(lat * 48 / 1000));
+        if (flushReq_.exchange(false)) {
+          if (dev_) {
+            int err;
+            pa_usec_t lat = pa_simple_get_latency(dev_, &err);
+            pa_simple_flush(dev_, &err);
+            frames_ = std::max(0L, frames_.load() - (long)(lat * 48 / 1000));
+          }
+          flushDone_++;
         }
         usleep(4000);
         nextWall = NowS();
@@ -176,13 +199,14 @@ class Audio {
       }
       // voices
       {
+        const float eg = effectGain_;
         std::lock_guard<std::mutex> l(vmu_);
         for (auto it = voices_.begin(); it != voices_.end();) {
           const auto& d = *it->d;
           int i = 0;
           for (; i < CH && it->pos * 2 + 1 < d.size(); i++, it->pos++) {
-            mix[2 * i] += d[it->pos * 2] * it->gain;
-            mix[2 * i + 1] += d[it->pos * 2 + 1] * it->gain;
+            mix[2 * i] += d[it->pos * 2] * it->gain * eg;
+            mix[2 * i + 1] += d[it->pos * 2 + 1] * it->gain * eg;
           }
           if (it->pos * 2 + 1 >= d.size()) it = voices_.erase(it); else ++it;
         }
@@ -214,7 +238,8 @@ class Audio {
   std::atomic<bool> stop_{false}, paused_{false}, stable_{false}, haveOff_{false}, flushReq_{false};
   std::atomic<long> frames_{0};
   std::atomic<double> off_{0}, frozen_{0}, userOffset_{0};
-  std::atomic<float> musicGain_{0.55f};
+  std::atomic<float> musicGain_{0.55f}, effectGain_{1.f};
+  std::atomic<int> flushDone_{0};
   double rate_ = 1.0;
   std::atomic<double> wall0_{0}, pauseWall_{0};
   std::mutex vmu_;

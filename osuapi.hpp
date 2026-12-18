@@ -190,7 +190,9 @@ class Client {
     for (auto& x : mods) {
       std::string a = x.is_string() ? x.get<std::string>() : (x.is_object() ? Str(x, "acronym") : "");
       if (a == "NF") m |= M_NF; else if (a == "EZ") m |= M_EZ; else if (a == "HD") m |= M_HD; else if (a == "HR") m |= M_HR;
-      else if (a == "DT" || a == "NC") m |= M_DT; else if (a == "HT" || a == "DC") m |= M_HT;
+      else if (a == "DT") m |= M_DT; else if (a == "NC") m |= M_NC; else if (a == "HT") m |= M_HT; else if (a == "DC") m |= M_DC;
+      else if (a == "SD") m |= M_SD; else if (a == "PF") m |= M_PF; else if (a == "FL") m |= M_FL;
+      else if (a == "RX") m |= M_RX; else if (a == "AP") m |= M_AP; else if (a == "SO") m |= M_SO;
     }
     return m;
   }

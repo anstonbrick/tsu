@@ -296,7 +296,7 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
     }
     if (st.view.sets.empty()) {
       f.Text(f.wu - 330, rowC(vp0 + 6), "No matching beatmaps", pal.Light3(), T_BOLD | T_CENTER);
-      f.Text(f.wu - 330, rowC(vp0 + 8), st.query.empty() ? "drop .osz files into the maps folder" : "try a different search", pal.Light4(), T_CENTER);
+      f.Text(f.wu - 330, rowC(vp0 + 8), st.query.empty() ? "no maps yet — go Back and open Browse to download some" : "try a different search", pal.Light4(), T_CENTER);
     }
   }
 

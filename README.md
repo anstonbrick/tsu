@@ -10,18 +10,21 @@ The UI is modelled on osu!lazer. Built with C++20, FTXUI (for screen buffers onl
 ## Run
 
 ```
-./build.sh                 # needs nix-shell (ftxui, libpulseaudio); produces ./tsu
+./build.sh                 # needs nix-shell (ftxui, libpulseaudio, nlohmann_json); produces ./tsu
 ./tsu                      # main menu -> song select
 ./tsu "some map.osz"       # import an .osz into maps/
 ./tsu --auto               # watch autoplay
 ./tsu --no-audio --no-video
 ```
 
+Without Nix, install FTXUI, libpulse, nlohmann_json and pkg-config, then:
+`g++ -std=c++20 -O2 -o tsu main.cpp $(pkg-config --cflags --libs ftxui libpulse-simple nlohmann_json) -pthread`
+
 Needs a terminal with pixel mouse, key-release events and truecolor (kitty works), a font with
 sextant glyphs, plus `ffmpeg`/`ffprobe`, `curl`, `unzip` and PulseAudio/PipeWire. Linux only.
 
-Beatmaps are not included. Put unpacked maps (or `.osz` files) in `maps/`, or use **Browse** in the menu (`./tsu --browse`):
-it searches public mirrors (osu.direct, then catboy.best), shows covers and difficulties, previews the song and
+Beatmaps are not included. Open **Browse** in the menu (`./tsu --browse`) to get some, or put unpacked maps
+(or `.osz` files) in `maps/`. Browse searches public mirrors (osu.direct, then catboy.best), shows covers and difficulties, previews the song and
 installs the map. Mirrors rate-limit downloads (osu.direct: 200/hour), so be gentle.
 
 ## Keys

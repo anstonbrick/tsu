@@ -2,6 +2,7 @@
 // the animated accuracy circle, rank, total score and statistics) plus the statistics panel
 // (hit-event histogram, unstable rate). Shown on the dimmed beatmap background.
 #pragma once
+#include "lb.hpp"
 #include "play.hpp"
 
 enum class Outcome { Finished, Quit, Retry };
@@ -145,6 +146,10 @@ inline void DrawResults(App& app, Frame& f, const Beatmap& bm, const RunResult& 
   f.Disc(x0 + 30, (y0 + ty1) / 2, 11, col::Pink, 1);
   f.Ring(x0 + 30, (y0 + ty1) / 2, 5.5, 2, col::White, 1);
   f.Text(x0 + 52, row(0.5) - 6, r.autoplay ? "Autoplay" : "guest", col::White, T_BOLD);
+  {
+    std::lock_guard<std::mutex> l(lb::Last().mu);
+    if (!r.autoplay && !lb::Last().text.empty()) f.Text(x0 + 52, row(2.5) - 6, lb::Last().text, pal.Light3(), 0);
+  }
   f.Text(x0 + 52, row(1.5) - 6, r.autoplay ? "score not saved" : (localRank > 0 ? "local rank #" + std::to_string(localRank) : "local rank —"), pal.Light3(), 0);
   if (r.mods) f.Text(x1 - 20, row(1.0) - 6, ModString(r.mods), col::Yellow, T_BOLD | T_RIGHT);
 

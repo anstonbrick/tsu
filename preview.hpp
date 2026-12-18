@@ -31,6 +31,18 @@ class Preview {
     }
     cv_.notify_all();
   }
+  // Play an audio file directly (a downloaded mirror preview): from its start, looping.
+  void RequestFile(const std::string& path) {
+    if (!enabled_) return;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      if (want_ == path) return;
+      want_ = path;
+      wantPrev_ = 0;
+      if (!th_.joinable()) th_ = std::thread(&Preview::Worker, this);
+    }
+    cv_.notify_all();
+  }
   // Stop and wait until the device has been released (call before starting gameplay audio).
   void Stop() {
     if (!enabled_ || !th_.joinable()) return;

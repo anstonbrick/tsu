@@ -9,7 +9,12 @@
 #include "beatmap.hpp"
 
 enum Judge : int { J_MISS = 0, J_50 = 50, J_100 = 100, J_300 = 300 };
-enum Sound : int { S_HIT = 0, S_TICK = 1, S_SOFT = 2 };
+// A hitsound trigger: which object, which of its edges (slider head = 0, repeats, tail = slides) or a slider tick.
+struct SoundEvt {
+  enum Kind { Edge = 0, Tick = 1 };
+  int obj = 0, kind = Edge, edge = 0;
+  double t = 0;
+};
 
 struct Popup {
   double time;
@@ -60,13 +65,14 @@ struct Stats {
 
 class Sim {
  public:
-  using SoundFn = std::function<void(int)>;
+  using SoundFn = std::function<void(const SoundEvt&)>;
   std::mutex mu;  // callers lock this around every call below
 
   explicit Sim(const Beatmap& bm) : bm_(bm), objs_(bm.objs), st_(bm.objs.size()) {
     for (size_t i = 0; i < objs_.size(); i++) st_[i].evHit.assign(objs_[i].events.size(), 0);
     double sum = bm.hp + bm.cs + bm.od;
     diffMult_ = sum <= 5 ? 2 : sum <= 12 ? 3 : sum <= 17 ? 4 : sum <= 24 ? 5 : 6;
+    SetupHealth();
   }
   const Beatmap& map() const { return bm_; }
   const std::vector<HitObject>& objs() const { return objs_; }
@@ -81,6 +87,10 @@ class Sim {
   int mask() const { return mask_; }
   bool anyMiss() const { return stats_.nMiss > 0; }
   void SetSound(SoundFn f) { sound_ = std::move(f); }
+  void SetNoFail(bool nf) { noFail_ = nf; }
+  bool Failed() const { return failed_; }
+  double FailTime() const { return failTime_; }
+  double DrainRate() const { return drain_; }
   bool AllDone() const { return first_ >= objs_.size(); }
   double SpinnerRequired(const HitObject& o) const {
     double rps = 2.0 + 0.25 * bm_.od;  // simplified: lenient vs. stable
@@ -131,6 +141,7 @@ class Sim {
   void Advance(double t) {
     if (t > now_) now_ = t;
     t = now_;
+    Drain(t);
     for (size_t i = first_; i < objs_.size() && objs_[i].time <= t; i++)
       if (!st_[i].done) Update(i, t);
     while (first_ < objs_.size() && st_[first_].done) first_++;
@@ -166,7 +177,94 @@ class Sim {
     return 0;
   }
 
-  void Sound(int s) { if (sound_) sound_(s); }
+  void Sound(size_t obj, int kind, int edge, double t) {
+    if (sound_) sound_(SoundEvt{(int)obj, kind, edge, t});
+  }
+
+  // ── health: port of lazer's OsuHealthProcessor / DrainingHealthProcessor ──
+  static double DR(double d, double mn, double mid, double mx) {
+    return d > 5 ? mid + (mx - mid) * (d - 5) / 5 : mid + (mid - mn) * (d - 5) / 5;
+  }
+  double MissHp() const { return DR(bm_.hp, -0.03, -0.125, -0.2); }        // circle / spinner miss
+  double TickMissHp() const { return DR(bm_.hp, -0.02, -0.075, -0.14); }   // slider part miss
+  void AddHp(double d, double t) {
+    stats_.hp = std::max(0.0, std::min(1.0, stats_.hp + d));
+    if (stats_.hp <= 0 && !noFail_ && !failed_) { failed_ = true; failTime_ = t; }
+  }
+  // combo-end bonus: lazer tracks the worst result in the combo (Perfect > Good > None)
+  void ComboNote(size_t i, int level) {
+    if (objs_[i].newCombo || i == 0) comboRes_ = 2;
+    comboRes_ = std::min(comboRes_, level);
+  }
+  double ComboBonus(size_t i, bool hit) const {
+    if (!hit || !lastInCombo_[i]) return 0;
+    return comboRes_ == 2 ? 0.07 : comboRes_ == 1 ? 0.05 : 0.03;
+  }
+
+  void SetupHealth() {
+    const size_t n = objs_.size();
+    lastInCombo_.assign(n, 0);
+    for (size_t i = 0; i < n; i++) lastInCombo_[i] = i + 1 == n || objs_[i + 1].newCombo || objs_[i + 1].kind == HitObject::Spinner;
+    if (n == 0) return;
+    drainStart_ = objs_.front().time;
+    endTime_ = 0;
+    for (auto& o : objs_) endTime_ = std::max(endTime_, std::max(o.time, o.endTime));
+    // no-drain periods around breaks (from the last object that ended before the break to the first after it)
+    for (auto& b : bm_.breaks) {
+      double a = -1e18, e = 1e18;
+      for (auto& o : objs_) {
+        const double oe = std::max(o.time, o.endTime);
+        if (oe <= b.first) a = oe;
+        if (o.time >= b.second) { e = o.time; break; }
+      }
+      noDrain_.push_back({a, e});
+    }
+    // simulate a perfect play to find the drain rate that keeps the lowest health at the HP-dependent target
+    struct Inc { double t, amt; };
+    std::vector<Inc> inc;
+    for (auto& o : objs_) {
+      if (o.kind == HitObject::Slider) {
+        inc.push_back({o.time, 0.02});
+        for (auto& ev : o.events) inc.push_back({ev.time, ev.type == 0 ? 0.015 : 0.02});
+      } else {
+        inc.push_back({std::max(o.time, o.endTime), 0.03});
+      }
+    }
+    std::stable_sort(inc.begin(), inc.end(), [](const Inc& a, const Inc& b) { return a.t < b.t; });
+    if (inc.size() <= 1) { drain_ = 0; return; }
+    double target = DR(bm_.hp, 0.99, 0.9, 0.4);
+    target = std::max(0.0, std::min(1.0, target));
+    int adjustment = 1;
+    double result = 1;
+    for (int iter = 0; iter < 31; iter++) {
+      double cur = 1, lowest = 1;
+      size_t cb = 0;
+      for (size_t i = 0; i < inc.size(); i++) {
+        const double ct = inc[i].t;
+        double lt = i > 0 ? inc[i - 1].t : drainStart_;
+        while (cb < bm_.breaks.size() && bm_.breaks[cb].second <= ct) { lt = ct; cb++; }
+        cur -= (ct - lt) * result;
+        lowest = std::min(lowest, cur);
+        cur = std::min(1.0, cur + inc[i].amt);
+        if (lowest < 0) break;
+      }
+      if (std::fabs(lowest - target) <= 0.01) break;
+      adjustment *= 2;
+      result += 1.0 / adjustment * (lowest > target ? 1 : lowest < target ? -1 : 0);
+    }
+    drain_ = result;
+  }
+
+  // Continuous drain between the last and the current time, skipping break periods.
+  void Drain(double t) {
+    if (drain_ <= 0 || objs_.empty()) return;
+    double a = std::max(lastDrainT_, drainStart_), b = std::min(t, endTime_);
+    lastDrainT_ = std::max(lastDrainT_, t);
+    if (b <= a) return;
+    double dt = b - a;
+    for (auto& p : noDrain_) dt -= std::max(0.0, std::min(b, p.second) - std::max(a, p.first));
+    if (dt > 0) AddHp(-drain_ * dt, t);
+  }
 
   void Apply(size_t i, int r, double t, bool comboStep) {
     ObjState& s = st_[i];
@@ -180,7 +278,10 @@ class Sim {
       if (r > 0) { S.combo++; S.maxCombo = std::max(S.maxCombo, S.combo); }
       else S.combo = 0;
     }
-    S.hp = std::max(0.0, std::min(1.0, S.hp + (r == 300 ? 0.025 : r == 100 ? 0.012 : r == 50 ? 0.0 : -0.07)));
+    if (objs_[i].kind != HitObject::Slider) {  // sliders are judged through their parts (head / ticks / repeats / tail)
+      ComboNote(i, r == 300 ? 2 : r == 100 ? 1 : 0);
+      AddHp((r == 300 ? 0.03 : r == 100 ? 0.011 : r == 50 ? 0.002 : MissHp()) + ComboBonus(i, r > 0), t);
+    }
     popups_.push_back({t, objs_[i].kind == HitObject::Slider ? objs_[i].EndPos() : objs_[i].pos, r});
   }
 
@@ -194,10 +295,14 @@ class Sim {
       stats_.score += 30;
       stats_.combo++;
       stats_.maxCombo = std::max(stats_.maxCombo, stats_.combo);
-      Sound(S_HIT);
+      ComboNote(i, 1);
+      AddHp(0.02, t);
+      Sound(i, SoundEvt::Edge, 0, t);
       popups_.push_back({t, objs_[i].pos, r});
     } else {
       stats_.combo = 0;
+      ComboNote(i, 1);
+      AddHp(TickMissHp(), t);
       popups_.push_back({t, objs_[i].pos, 0});
     }
   }
@@ -223,7 +328,7 @@ class Sim {
       if (r > 0) hitErr_.push_back((float)dt);
       if (o.kind == HitObject::Circle) {
         Apply(i, r, t, true);
-        if (r > 0) Sound(S_HIT);
+        if (r > 0) Sound(i, SoundEvt::Edge, 0, t);
       } else {
         HeadResult(i, r, t);
       }
@@ -252,11 +357,20 @@ class Sim {
           stats_.score += ev.type == 0 ? 10 : 30;
           stats_.combo++;
           stats_.maxCombo = std::max(stats_.maxCombo, stats_.combo);
-          stats_.hp = std::min(1.0, stats_.hp + 0.004);
-          Sound(ev.type == 0 ? S_TICK : S_SOFT);
+          if (ev.type == 0) {
+            AddHp(0.015, ev.time);
+            Sound(i, SoundEvt::Tick, 0, ev.time);
+          } else {
+            int edge = o.slides;  // tail
+            if (ev.type == 1) { edge = 1; for (size_t q = 0; q < s.nextEv; q++) edge += o.events[q].type == 1; }
+            ComboNote(i, 2);
+            AddHp(0.02 + (ev.type == 2 ? ComboBonus(i, true) : 0), ev.time);
+            Sound(i, SoundEvt::Edge, edge, ev.time);
+          }
         } else {
           stats_.combo = 0;
-          stats_.hp = std::max(0.0, stats_.hp - 0.03);
+          ComboNote(i, 1);
+          AddHp(TickMissHp(), ev.time);
         }
         s.nextEv++;
       }
@@ -270,7 +384,7 @@ class Sim {
         double ratio = s.rot / SpinnerRequired(o);
         int r = ratio >= 1 ? J_300 : ratio >= 0.9 ? J_100 : ratio >= 0.75 ? J_50 : J_MISS;
         Apply(i, r, o.endTime, true);
-        if (r > 0) Sound(S_HIT);
+        if (r > 0) Sound(i, SoundEvt::Edge, 0, o.endTime);
       }
     }
   }
@@ -289,6 +403,12 @@ class Sim {
   int mask_ = 0, diffMult_ = 3;
   double now_ = -1e9, lastInputT_ = -1e9;
   size_t first_ = 0;
+  // health
+  double drain_ = 0, drainStart_ = 0, endTime_ = 0, lastDrainT_ = -1e18, failTime_ = 0;
+  std::vector<std::pair<double, double>> noDrain_;
+  std::vector<char> lastInCombo_;
+  int comboRes_ = 2;
+  bool noFail_ = false, failed_ = false;
 };
 
 // ───────────────────────── autopilot ─────────────────────────

@@ -7,5 +7,5 @@ cd "$(dirname "$0")"
 if [[ "${1:-}" == "test" ]]; then
   exec g++ -std=c++20 -O2 -Wall -Wextra -o selftest selftest.cpp
 fi
-exec nix-shell -p ftxui pkg-config libpulseaudio --run \
-  'g++ -std=c++20 -O2 -Wall -Wextra -o tsu main.cpp $(pkg-config --cflags --libs ftxui libpulse-simple) -pthread'
+exec nix-shell -p ftxui pkg-config libpulseaudio nlohmann_json --run \
+  'g++ -std=c++20 -O2 -Wall -Wextra -o tsu main.cpp $(pkg-config --cflags --libs ftxui libpulse-simple nlohmann_json) -pthread'

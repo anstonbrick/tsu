@@ -5,6 +5,8 @@
 #include <cctype>
 
 #include "app.hpp"
+#include "lb.hpp"
+#include "osuapi.hpp"
 
 struct SelMem {
   int mapIdx = 0;
@@ -55,6 +57,13 @@ inline Moded ModedDiff(const Beatmap& b, unsigned mods) {
   Moded m{b.cs, b.ar, b.od, b.hp};
   if (mods & M_EZ) { m.cs *= .5; m.ar *= .5; m.od *= .5; m.hp *= .5; }
   if (mods & M_HR) { m.cs = std::min(10.0, m.cs * 1.3); m.ar = std::min(10.0, m.ar * 1.4); m.od = std::min(10.0, m.od * 1.4); m.hp = std::min(10.0, m.hp * 1.4); }
+  const double rate = ModRate(mods);
+  if (rate != 1.0) {  // DT/HT: show AR / OD as they effectively play in real time
+    const double pre = (m.ar > 5 ? 1200 - 150 * (m.ar - 5) : 1200 + 120 * (5 - m.ar)) / rate;
+    m.ar = pre > 1200 ? (1800 - pre) / 120 : 5 + (1200 - pre) / 150;
+    const double w = (80 - 6 * m.od) / rate;
+    m.od = (80 - w) / 6;
+  }
   return m;
 }
 
@@ -76,6 +85,7 @@ struct SelectScreenState {
   int hover = -1;
   std::string boardKey;
   std::vector<ScoreRec> board;
+  int boardSrc = 0;  // ranking panel source: 0 local, 1 tsu server, 2 osu! (official, read-only)
   double t = 0;
 };
 
@@ -246,14 +256,15 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
         put(r0 + 4, tx, "mapped by " + s.creator, pal.Light2(), 0, (cr - tx) * 0.5);
         double dx = cr - 2 * f.CellW() * (double)s.maps.size();
         for (int k = (int)s.maps.size() - 1; k >= 0; k--) {
-          put(r0 + 4, dx, "●", StarColour(app.maps[s.maps[k]].stars), T_BOLD);
+          put(r0 + 4, dx, "●", StarColour(StarsFor(app.maps[s.maps[k]], app.mods)), T_BOLD);
           dx += 2 * f.CellW();
         }
         if (r0 + 1 >= vp0 && r0 < vp1) f.AddHot(x0, std::max(y0, rowY(vp0)), x1, std::min(y1, rowY(vp1)), id);
       } else {
         const MapSet& s = app.sets[st.view.sets[it.v]];
         const MapEntry& m = app.maps[s.maps[it.d]];
-        const RGB dc = StarColour(m.stars);
+        const double mst = StarsFor(m, app.mods);
+        const RGB dc = StarColour(mst);
         f.Shadow(x0, y0, x1, y1, 10, kShear, isSelDiff ? 10 : 4, isSelDiff ? dc : col::Black, isSelDiff ? 0.6f : 0.3f);
         f.Shape(x0, y0, x1, y1, 10, kShear, [&](double ux, double uy) {
           float a = (float)Clamp01((ux - x0) / (x1 - x0));
@@ -270,7 +281,7 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
         put(r0 + 1, tx, m.bm.version, col::White, T_BOLD, cr - tx - 150);
         put(r0 + 2, tx, "mapped by " + m.bm.creator, RGB{205, 210, 222}, 0, cr - tx - 150);
         if (r0 + 1 >= vp0 && r0 + 2 < vp1) {
-          StarPill(f, cr, rowC(r0 + 1.5), m.stars, true);
+          StarPill(f, cr, rowC(r0 + 1.5), mst, true);
           // best local rank
           auto bs = BestScores().find(ScoreKey(m.bm));
           if (bs != BestScores().end()) {
@@ -309,15 +320,15 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
       f.Text(lx, rowC(7) + 2, b.artist, pal.Light1(), 0, lw - lx - 40);
       // difficulty row
       {
-        StarPill(f, lx + (Frame::TextCells("★ 0.00") + 2) * f.CellW(), rowC(9) + 4, cur->stars);
+        StarPill(f, lx + (Frame::TextCells("★ 0.00") + 2) * f.CellW(), rowC(9) + 4, StarsFor(*cur, app.mods));
         double dx = lx + (Frame::TextCells("★ 0.00") + 3) * f.CellW();
         f.Text(dx, rowC(9) + 4, b.version, col::White, T_BOLD, lw - dx - 40);
         f.Text(lx, rowC(10) + 6, "mapped by " + b.creator, pal.Light3(), 0, lw - lx - 40);
       }
       double x = lx;
       char buf[48];
-      sel::Chip(f, x, rowC(12) + 2, "Length", Mmss(b.LengthMs()), pal, col::Pink);
-      snprintf(buf, sizeof buf, "%.0f", b.bpm);
+      sel::Chip(f, x, rowC(12) + 2, "Length", Mmss(b.LengthMs() / ModRate(app.mods)), pal, col::Pink);
+      snprintf(buf, sizeof buf, "%.0f", b.bpm * ModRate(app.mods));
       sel::Chip(f, x, rowC(12) + 2, "BPM", buf, pal, col::Pink);
       snprintf(buf, sizeof buf, "%zu", b.objs.size());
       sel::Chip(f, x, rowC(12) + 2, "Objects", buf, pal, col::Pink);
@@ -345,7 +356,7 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
       sel::StatBar(f, pal, lx, lw - 50, rowC(r0 + 4), "Approach Rate", md.ar, 10, hl, lab);
       sel::StatBar(f, pal, lx, lw - 50, rowC(r0 + 5), "Accuracy", md.od, 10, hl, lab);
       sel::StatBar(f, pal, lx, lw - 50, rowC(r0 + 6), "HP Drain", md.hp, 10, hl, lab);
-      sel::StatBar(f, pal, lx, lw - 50, rowC(r0 + 7), "~ Star Rating", cur->stars, 10, StarColour(cur->stars), lab);
+      sel::StatBar(f, pal, lx, lw - 50, rowC(r0 + 7), "~ Star Rating", StarsFor(*cur, app.mods), 10, StarColour(StarsFor(*cur, app.mods)), lab);
       nextRow = r1 + 1;
     }
     // local ranking wedge
@@ -354,11 +365,32 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
       const double y0 = rowY(r0), y1 = rowY(r1) - 2;
       f.Shape(-30, y0, lw, y1, 10, kShear, [&](double, double) { return Paint{pal.Background5(), 0.96f}; });
       const double lx = 30;
-      f.Text(lx, rowC(r0 + 1), "Local Ranking", pal.Light1(), T_BOLD);
-      if (st.board.empty()) {
+      f.Text(lx, rowC(r0 + 1), st.boardSrc == 2 ? "osu! Ranking" : st.boardSrc == 1 ? "tsu Server Ranking" : "Local Ranking", pal.Light1(), T_BOLD);
+      f.Text(lw - 50, rowC(r0 + 1), std::string("F4 ") + (st.boardSrc == 0 ? "tsu" : st.boardSrc == 1 ? "osu!" : "local"), pal.Light4(), T_RIGHT);
+      lb::Board ob;
+      if (st.boardSrc && !st.boardKey.empty() && st.boardKey.compare(0, 4, "md5:") == 0)
+        ob = st.boardSrc == 1 ? lb::Boards().Get(st.boardKey.substr(4)) : osuapi::Boards().Get(st.boardKey.substr(4));
+      const int maxRows = (r1 - r0 - 2) / 3;
+      if (st.boardSrc) {
+        if (ob.state == lb::Board::Loading) f.Text(lx, rowC(r0 + 3), "loading…", pal.Light4(), 0);
+        else if (ob.state == lb::Board::Failed) f.Text(lx, rowC(r0 + 3), ob.err, Hex(0xff8888), 0, lw - 60);
+        else if (ob.top.empty()) f.Text(lx, rowC(r0 + 3), st.boardSrc == 1 ? "No scores on the server yet." : "No scores on osu! for this map.", pal.Light4(), 0);
+        for (int i = 0; ob.state == lb::Board::Ready && i < std::min<int>(maxRows, (int)ob.top.size()); i++) {
+          const lb::Entry& e = ob.top[i];
+          const int rr = r0 + 2 + i * 3;
+          const double ry0 = rowY(rr), ry1 = rowY(rr + 3) - 3;
+          f.Shape(lx - 12, ry0, lw - 28, ry1, 8, kShear, [&](double, double) { return Paint{pal.Background3(), 0.95f}; });
+          f.Text(lx, rowC(rr + 1), "#" + std::to_string(i + 1), pal.Light4(), T_BOLD);
+          f.Text(lx + 5 * f.CellW(), rowC(rr + 1), e.name, col::White, T_BOLD, lw * 0.4);
+          f.Text(lw - 50, rowC(rr + 1), Commas(e.score), col::White, T_BOLD | T_RIGHT);
+          char b2[64];
+          snprintf(b2, sizeof b2, "%s  %.2f%%  %dx", e.rank.c_str(), e.acc * 100, e.combo);
+          f.Text(lx + 5 * f.CellW(), rowC(rr + 2) - 3, b2, pal.Light3(), 0);
+          if (e.mods) f.Text(lw - 50, rowC(rr + 2) - 3, ModString(e.mods), pal.Highlight1(), T_BOLD | T_RIGHT);
+        }
+      } else if (st.board.empty()) {
         f.Text(lx, rowC(r0 + 3), "No scores yet — be the first!", pal.Light4(), 0);
       } else {
-        const int maxRows = (r1 - r0 - 2) / 3;
         for (int i = 0; i < std::min<int>(maxRows, (int)st.board.size()); i++) {
           const ScoreRec& sr = st.board[i];
           const int rr = r0 + 2 + i * 3;
@@ -469,7 +501,7 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
     int n;
     const ModInfo* mods = ModList(n);
     struct ColDef { const char* name; RGB c; std::vector<int> idx; };
-    std::vector<ColDef> cols = {{"Difficulty Reduction", Hex(0xb2ff66), {0, 1}}, {"Difficulty Increase", Hex(0xff6666), {2, 3}}, {"Automation", Hex(0x66ccff), {4}}};
+    std::vector<ColDef> cols = {{"Difficulty Reduction", Hex(0xb2ff66), {0, 1, 2}}, {"Difficulty Increase", Hex(0xff6666), {3, 4, 5}}, {"Automation", Hex(0x66ccff), {6}}};
     const double cwid = (pw - 100) / 3;
     for (int c = 0; c < 3; c++) {
       const double cx0 = px0 + 40 + c * (cwid + 10);
@@ -530,6 +562,8 @@ inline void ToggleMod(App& app, unsigned bit) {
   app.mods ^= bit;
   if ((bit == M_EZ) && (app.mods & M_EZ)) app.mods &= ~M_HR;
   if ((bit == M_HR) && (app.mods & M_HR)) app.mods &= ~M_EZ;
+  if ((bit == M_DT) && (app.mods & M_DT)) app.mods &= ~M_HT;
+  if ((bit == M_HT) && (app.mods & M_HT)) app.mods &= ~M_DT;
 }
 
 inline SelResult SelectScreen(App& app) {
@@ -631,6 +665,7 @@ inline SelResult SelectScreen(App& app) {
           st.diff = rand() % app.sets[st.view.sets[st.vSet]].maps.size();
         }
       } else if (k == K_F3) st.optOpen = !st.optOpen;
+      else if (k == K_F4) st.boardSrc = (st.boardSrc + 1) % 3;
       else if (k == K_TAB) { st.sortMode = (st.sortMode + 1) % 4; setQuery(st.query); }
       else if (k == K_BACKSPACE) { if (!st.query.empty()) { std::string q = st.query; q.pop_back(); setQuery(q); } }
       else if (k >= 32 && k < 127 && !(e.mods & 6)) { setQuery(st.query + (char)k); }

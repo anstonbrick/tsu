@@ -7,10 +7,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "md5.hpp"
 
 struct Vec2 {
   double x = 0, y = 0;
@@ -151,6 +154,7 @@ inline SliderPath BuildSliderPath(char type, const std::vector<Vec2>& ctrl, doub
 struct TimingPoint {
   double time = 0, beatLength = 500;
   bool uninherited = true;
+  int sampleSet = 0, sampleIndex = 0, volume = 100;  // sampleSet: 0 = beatmap default, 1 normal, 2 soft, 3 drum
 };
 
 struct SliderEvent {
@@ -174,6 +178,11 @@ struct HitObject {
   std::shared_ptr<SliderPath> path;
   std::vector<Vec2> drawPts;  // resampled path for rendering
   std::vector<SliderEvent> events;
+  // hitsounds (legacy: bit 1 normal, 2 whistle, 4 finish, 8 clap); edge arrays are per slider edge (slides + 1)
+  int hitSound = 0, normalSet = 0, addSet = 0, sampleIndex = 0, sampleVol = 0;
+  std::string sampleFile;
+  std::vector<int> edgeSounds;
+  std::vector<std::array<int, 2>> edgeSets;
 
   Vec2 BallPos(double t) const {
     if (kind != Slider || !path) return pos;
@@ -191,9 +200,14 @@ struct HitObject {
 };
 
 struct Beatmap {
+  int setId = 0, mapId = 0;  // [Metadata] BeatmapSetID / BeatmapID (0 when unknown)
+  std::string md5;           // MD5 of the .osu file: osu!'s beatmap identity (matches the API's `checksum`)
   std::string dir, file, audioFile, title, artist, creator, version, source, tags, bgFile, videoFile;
   double videoOffset = 0;
   double previewTime = -1;
+  double stackLeniency = 0.7;
+  int defaultSampleSet = 1;  // [General] SampleSet
+  bool stacked = false;     // ApplyStacking has run on this copy
   double hp = 5, cs = 5, od = 5, ar = -1, sliderMult = 1.4, tickRate = 1;
   int mode = 0, audioLeadIn = 0;
   std::vector<TimingPoint> timing;
@@ -259,9 +273,15 @@ inline void Beatmap::DeriveDifficulty() {
 // Loads and finalizes a beatmap. Returns false (and sets err) if it isn't osu!standard / unreadable.
 inline bool LoadBeatmap(const std::string& path, Beatmap& bm, std::string* err = nullptr) {
   using namespace detail;
-  std::ifstream f(path);
-  if (!f) { if (err) *err = "cannot open " + path; return false; }
+  std::string raw;
+  {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { if (err) *err = "cannot open " + path; return false; }
+    raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  std::istringstream f(raw);
   bm = Beatmap{};
+  bm.md5 = md5::Hex(raw);
   bm.file = path;
   bm.dir = path.substr(0, path.find_last_of('/'));
   std::string line, section;
@@ -281,6 +301,9 @@ inline bool LoadBeatmap(const std::string& path, Beatmap& bm, std::string* err =
       tp.time = atof(p[0].c_str());
       tp.beatLength = atof(p[1].c_str());
       tp.uninherited = p.size() > 6 ? atoi(p[6].c_str()) != 0 : tp.beatLength > 0;
+      if (p.size() > 3) tp.sampleSet = atoi(p[3].c_str());
+      if (p.size() > 4) tp.sampleIndex = atoi(p[4].c_str());
+      if (p.size() > 5) tp.volume = std::max(0, std::min(100, atoi(p[5].c_str())));
       bm.timing.push_back(tp);
       continue;
     }
@@ -307,6 +330,8 @@ inline bool LoadBeatmap(const std::string& path, Beatmap& bm, std::string* err =
       else if (k == "Mode") bm.mode = atoi(v.c_str());
       else if (k == "AudioLeadIn") bm.audioLeadIn = atoi(v.c_str());
       else if (k == "PreviewTime") bm.previewTime = atof(v.c_str());
+      else if (k == "StackLeniency") bm.stackLeniency = atof(v.c_str());
+      else if (k == "SampleSet") bm.defaultSampleSet = v == "Soft" ? 2 : v == "Drum" ? 3 : 1;
     } else if (section == "[Metadata]") {
       if (k == "Title") bm.title = v;
       else if (k == "Artist") bm.artist = v;
@@ -314,6 +339,8 @@ inline bool LoadBeatmap(const std::string& path, Beatmap& bm, std::string* err =
       else if (k == "Version") bm.version = v;
       else if (k == "Source") bm.source = v;
       else if (k == "Tags") bm.tags = v;
+      else if (k == "BeatmapSetID") bm.setId = std::max(0, atoi(v.c_str()));
+      else if (k == "BeatmapID") bm.mapId = std::max(0, atoi(v.c_str()));
     } else if (section == "[Difficulty]") {
       if (k == "HPDrainRate") bm.hp = atof(v.c_str());
       else if (k == "CircleSize") bm.cs = atof(v.c_str());
@@ -374,6 +401,26 @@ inline bool LoadBeatmap(const std::string& path, Beatmap& bm, std::string* err =
     o.comboColor = colorIdx < 0 ? 0 : colorIdx;
     o.comboNumber = ++number;
     o.endTime = o.time;
+    o.hitSound = atoi(p[4].c_str());
+    auto parseSample = [&](const std::string& s) {  // normalSet:addSet:index:volume:filename
+      auto q = Split(s, ':');
+      if (q.size() > 0) o.normalSet = atoi(q[0].c_str());
+      if (q.size() > 1) o.addSet = atoi(q[1].c_str());
+      if (q.size() > 2) o.sampleIndex = atoi(q[2].c_str());
+      if (q.size() > 3) o.sampleVol = atoi(q[3].c_str());
+      if (q.size() > 4) o.sampleFile = Trim(q[4]);
+    };
+    if (o.kind == HitObject::Circle && p.size() > 5) parseSample(p[5]);
+    if (o.kind == HitObject::Spinner && p.size() > 6) parseSample(p[6]);
+    if (o.kind == HitObject::Slider) {
+      if (p.size() > 10) parseSample(p[10]);
+      if (p.size() > 8) for (auto& s : Split(p[8], '|')) o.edgeSounds.push_back(atoi(s.c_str()));
+      if (p.size() > 9)
+        for (auto& s : Split(p[9], '|')) {
+          auto q = Split(s, ':');
+          o.edgeSets.push_back({q.size() > 0 ? atoi(q[0].c_str()) : 0, q.size() > 1 ? atoi(q[1].c_str()) : 0});
+        }
+    }
     if (o.kind == HitObject::Spinner) {
       o.pos = {256, 192};
       o.endTime = p.size() > 5 ? atof(p[5].c_str()) : o.time + 1000;
@@ -424,4 +471,58 @@ inline bool LoadBeatmap(const std::string& path, Beatmap& bm, std::string* err =
   std::stable_sort(bm.objs.begin(), bm.objs.end(), [](auto& a, auto& b) { return a.time < b.time; });
   if (bm.objs.empty()) { if (err) *err = "no hit objects"; return false; }
   return true;
+}
+
+// ── note stacking (port of lazer's OsuBeatmapProcessor.applyStacking, "v6+" algorithm) ──
+// Overlapping objects that follow each other closely are nudged up-left so every one stays visible/clickable.
+// Call once on a private copy, after difficulty (mods) are final; moves whole objects, slider paths included.
+inline void ApplyStacking(Beatmap& bm) {
+  if (bm.stacked) return;
+  bm.stacked = true;
+  const int n = (int)bm.objs.size();
+  if (n == 0) return;
+  auto& O = bm.objs;
+  const double thr = (int)bm.preempt * bm.stackLeniency;
+  const double kDist = 3;
+  std::vector<int> sh(n, 0);
+  auto spin = [&](int i) { return O[i].kind == HitObject::Spinner; };
+  auto slider = [&](int i) { return O[i].kind == HitObject::Slider; };
+  auto endT = [&](int i) { return O[i].kind == HitObject::Circle ? O[i].time : O[i].endTime; };
+  for (int i = n - 1; i > 0; i--) {
+    int cur = i, k = i;
+    if (sh[i] != 0 || spin(i)) continue;
+    if (O[i].kind == HitObject::Circle) {
+      while (--k >= 0) {
+        if (spin(k)) continue;
+        if ((int)O[cur].time - (int)endT(k) > thr) break;
+        if (slider(k) && Dist(O[k].EndPos(), O[cur].pos) < kDist) {
+          const int offset = sh[cur] - sh[k] + 1;
+          for (int j = k + 1; j <= i; j++)
+            if (Dist(O[k].EndPos(), O[j].pos) < kDist) sh[j] -= offset;
+          break;
+        }
+        if (Dist(O[k].pos, O[cur].pos) < kDist) { sh[k] = sh[cur] + 1; cur = k; }
+      }
+    } else if (slider(i)) {
+      while (--k >= 0) {
+        if (spin(k)) continue;
+        if (O[cur].time - O[k].time > thr) break;
+        if (Dist(O[k].EndPos(), O[cur].pos) < kDist) { sh[k] = sh[cur] + 1; cur = k; }
+      }
+    }
+  }
+  const double unit = bm.radius / 64.0 * -6.4;  // Scale * -6.4 (radius = 64 * Scale)
+  for (int i = 0; i < n; i++) {
+    if (sh[i] == 0) continue;
+    const Vec2 d{sh[i] * unit, sh[i] * unit};
+    HitObject& o = O[i];
+    o.pos = o.pos + d;
+    for (auto& c : o.ctrl) c = c + d;
+    for (auto& p : o.drawPts) p = p + d;
+    for (auto& e : o.events) e.pos = e.pos + d;
+    if (o.path) {
+      o.path = std::make_shared<SliderPath>(*o.path);
+      for (auto& p : o.path->pts) p = p + d;
+    }
+  }
 }

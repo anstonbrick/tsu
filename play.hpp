@@ -3,6 +3,7 @@
 // song progress). Layout follows osu!lazer's ArgonSkin default component placement.
 #pragma once
 #include "app.hpp"
+#include "online.hpp"
 #include "video.hpp"
 #include "sim.hpp"
 
@@ -15,6 +16,7 @@ struct PlayOpts {
   double pixAspect = 1;
   double mult = 1;
   double bgDim = 0.2;
+  const std::vector<online::LiveRow>* live = nullptr;  // multiplayer scoreboard (null in solo play)
 };
 
 // ── seven-segment "wireframe" counters drawn directly on the sub-pixel raster ──
@@ -321,23 +323,40 @@ inline void DrawPlay(Frame& f, const Sim& sim, double t, const PlayOpts& po, con
     RGB c = JudgeColour(p.kind) * (0.45f + 0.55f * k);
     f.TextCell(cx, cy - 1, p.kind == 0 ? "x" : std::to_string(p.kind), c, T_BOLD | T_CENTER);
   }
+
+  // multiplayer scoreboard, right edge under the accuracy readout
+  if (po.live && !po.live->empty()) {
+    const int n = (int)std::min<size_t>(po.live->size(), 8), row0 = 9, w = 30;
+    f.Box(f.wu - (w + 2) * f.CellW(), f.UY(row0) - 4, f.wu - 6, f.UY(row0 + n) + 4, col::Black, 0.38f);
+    for (int i = 0; i < n; i++) {
+      const online::LiveRow& r = (*po.live)[i];
+      char sc[24];
+      snprintf(sc, sizeof sc, "%ld", r.score);
+      const RGB c = r.me ? col::Yellow : (r.fin ? RGB{150, 160, 180} : white);
+      std::string nm = r.name;
+      while (ftxui::string_width(nm) > 14) { nm.pop_back(); while (!nm.empty() && ((unsigned char)nm.back() & 0xC0) == 0x80) nm.pop_back(); }
+      f.TextCell(cols - 1 - w, row0 + i, std::to_string(i + 1) + " " + nm, c, r.me ? T_BOLD : 0);
+      f.TextCell(cols - 3, row0 + i, sc, c, T_BOLD | T_RIGHT);
+    }
+  }
 }
 
 // Pause / retry menu (lazer's PauseOverlay: dim, yellow title, Continue / Retry / Quit).
-inline void DrawPause(App& app, Frame& f, int sel, int hover, const std::string& info) {
-  f.Box(0, 0, f.wu, f.hu, col::Black, 0.62f);
+inline void DrawPause(App& app, Frame& f, int sel, int hover, const std::string& info, bool failed = false) {
+  f.Box(0, 0, f.wu, f.hu, failed ? RGB{40, 0, 0} : col::Black, failed ? 0.72f : 0.62f);
   f.DimText(0.45f);
   const double cx = f.wu / 2;
   f.CutText(cx - 260, f.UY(13), cx + 260, f.UY(39));
-  f.Text(cx, f.UY(14) + 6, "paused", col::Yellow, T_BOLD | T_CENTER);
+  f.Text(cx, f.UY(14) + 6, failed ? "failed" : "paused", failed ? Hex(0xff4444) : col::Yellow, T_BOLD | T_CENTER);
   f.Text(cx, f.UY(16), info, app.pal.Light3(), T_CENTER);
   const char* labels[3] = {"Continue", "Retry", "Quit"};
   const RGB cols3[3] = {Hex(0x66b30a), Hex(0xe6a800), Hex(0xcc2244)};
   const double bw = 330, bh = f.UY(5) - f.UY(0) - 6;
-  for (int i = 0; i < 3; i++) {
-    const double y0 = f.UY(19 + i * 6);
+  int slot = 0;
+  for (int i = failed ? 1 : 0; i < 3; i++, slot++) {
+    const double y0 = f.UY(19 + slot * 6);
     DrawBigButton(f, cx - bw / 2, y0, cx + bw / 2, y0 + bh, cols3[i], labels[i], sel == i || hover == 10 + i);
     f.AddHot(cx - bw / 2, y0, cx + bw / 2, y0 + bh, 10 + i);
   }
-  f.Text(cx, f.UY(19 + 18) + 4, "↑↓ choose · Enter confirm · Esc continue", app.pal.Light4(), T_CENTER);
+  f.Text(cx, f.UY(19 + 18) + 4, failed ? "↑↓ choose · Enter confirm · Esc back" : "↑↓ choose · Enter confirm · Esc continue", app.pal.Light4(), T_CENTER);
 }

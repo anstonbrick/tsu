@@ -145,7 +145,9 @@ def main():
     extra = sys.argv[3:]
     if scen in ('select', 'mods', 'search', 'game', 'results'):
         extra = ['--select'] + extra
-    r = Rec(out, ['--no-audio'] + extra)
+    if scen in ('browse', 'browse_dl'):
+        extra = ['--browse'] + extra
+    r = Rec(out, ([] if os.environ.get('REC_AUDIO') else ['--no-audio']) + extra)
     r.wait(0.4)
     r.send('\x1b[?1016;2$y\x1b[?0u\x1b[?62;c')
     r.wait(1.2)
@@ -154,6 +156,26 @@ def main():
         r.send('\x1b[13u'); r.wait(1.0); r.snap('top')
         r.send('\x1b[13u'); r.wait(1.0); r.snap('play')
         r.send('\x1b[27u'); r.wait(0.6); r.send('b'); r.wait(0.8); r.snap('browse')
+    elif scen == 'browse':
+        r.wait(float(os.environ.get('NET_WAIT', '4.0'))); r.snap('listing')
+        for i in range(2):
+            r.send('\x1b[B'); r.wait(0.5)
+        r.wait(float(os.environ.get('NET_WAIT', '4.0'))); r.snap('down2')
+        for ch in os.environ.get('BROWSE_Q', 'god-ish'):
+            r.send(f'\x1b[{ord(ch)}u'); r.wait(0.08)
+        r.wait(float(os.environ.get('NET_WAIT', '4.0'))); r.snap('searched')
+        r.send('\x1b[C'); r.wait(0.5); r.snap('diff_right')
+        r.send('\x1b[14~'); r.wait(0.5); r.snap('local_tab')
+    elif scen == 'browse_dl':
+        r.wait(float(os.environ.get('NET_WAIT', '4.0')))
+        for ch in os.environ.get('BROWSE_Q', ''):
+            r.send(f'\x1b[{ord(ch)}u'); r.wait(0.08)
+        r.wait(float(os.environ.get('NET_WAIT', '4.0'))); r.snap('listing')
+        r.send('\x1b[12~'); r.wait(0.3)  # F2: no video (smaller download)
+        r.send('\x1b[13u'); r.wait(0.6); r.snap('dl_start')
+        for i in range(int(os.environ.get('DL_SNAPS', '6'))):
+            r.wait(float(os.environ.get('DL_STEP', '1.5'))); r.snap(f'dl{i}')
+        r.send('\x1b[13u'); r.wait(2.0); r.snap('in_select')
     elif scen == 'select':
         for i in range(3):
             r.send('\x1b[B'); r.wait(0.5)

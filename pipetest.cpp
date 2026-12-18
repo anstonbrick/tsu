@@ -1,12 +1,14 @@
 // End-to-end input check, headless: Autopilot -> raw terminal bytes (SGR-pixel mouse + kitty key
 // events) -> term::Parse -> ApplyGameInput (window px -> osu coords) -> Sim. Must still be all 300s.
 #include <cstdio>
+#include "meta.hpp"
 #include "playinput.hpp"
 int main(int argc, char** argv) {
   int bad = 0;
   for (int a = 1; a < argc; a++) {
-    Beatmap bm;
-    if (!LoadBeatmap(argv[a], bm)) continue;
+    Beatmap bm0;
+    if (!LoadBeatmap(argv[a], bm0)) continue;
+    Beatmap bm = ApplyMods(bm0, 0);
     Layout L; L.cols = 202; L.rows = 60; L.cw = 14; L.ch = 29; L.pixelMouse = true; L.Compute();
     Sim sim(bm); Autopilot ap(bm);
     int lastMask = 0; std::string buf; std::vector<InEvent> evs; long nev = 0;

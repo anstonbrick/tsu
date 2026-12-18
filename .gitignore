@@ -7,3 +7,5 @@
 *.ppm
 # beatmaps belong to their creators - keep them local
 /maps/
+/server/tsu-server
+__pycache__/

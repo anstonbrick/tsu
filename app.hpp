@@ -7,9 +7,11 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 
 #include "audio.hpp"
 #include "meta.hpp"
+#include "net.hpp"
 #include "preview.hpp"
 #include "term.hpp"
 #include "ui.hpp"
@@ -19,8 +21,14 @@ namespace fs = std::filesystem;
 struct MapEntry {
   Beatmap bm;
   double stars = 0;
+  mutable double stars15 = -1, stars075 = -1;  // lazily computed star estimates under DT / HT
   int set = 0;
 };
+inline double StarsFor(const MapEntry& m, unsigned mods) {
+  if (mods & M_DT) { if (m.stars15 < 0) m.stars15 = StarRating(m.bm, 1.5); return m.stars15; }
+  if (mods & M_HT) { if (m.stars075 < 0) m.stars075 = StarRating(m.bm, 0.75); return m.stars075; }
+  return m.stars;
+}
 struct MapSet {
   std::string dir, title, artist, creator, source, tags;
   std::vector<int> maps;  // indices into App::maps, ascending star rating
@@ -118,7 +126,7 @@ struct App {
   }
 
   void Rebuild() {  // group difficulties into sets
-    for (auto& m : maps) m.stars = StarRating(m.bm);
+    for (auto& m : maps) if (m.stars <= 0) m.stars = StarRating(m.bm);  // new entries only (keeps imports quick)
     std::sort(maps.begin(), maps.end(), [](const MapEntry& a, const MapEntry& b) {
       if (a.bm.dir != b.bm.dir) return a.bm.dir < b.bm.dir;
       return a.stars < b.stars;
@@ -140,6 +148,7 @@ struct App {
     if (fs::exists(mapsDir))
       for (auto& d : fs::recursive_directory_iterator(mapsDir)) {
         if (!d.is_regular_file() || d.path().extension() != ".osu") continue;
+        if (d.path().string().find("/.tsu-import-") != std::string::npos) continue;  // half-installed download
         MapEntry m;
         std::string err;
         if (!LoadBeatmap(d.path().string(), m.bm, &err)) continue;
@@ -147,11 +156,34 @@ struct App {
       }
     Rebuild();
   }
+  // Adds one freshly installed folder to the library without a full rescan. `selIdx` (optional) is an index into
+  // `maps` that must keep pointing at the same difficulty, because Rebuild() reorders the list.
+  int AddSetFromDir(const std::string& dir, int* selIdx = nullptr) {
+    std::string keep;
+    if (selIdx && *selIdx >= 0 && *selIdx < (int)maps.size()) keep = maps[*selIdx].bm.file;
+    std::error_code ec;
+    std::set<std::string> have;
+    for (auto& m : maps) have.insert(m.bm.file);
+    int added = 0;
+    for (auto& d : fs::recursive_directory_iterator(dir, ec)) {
+      if (!d.is_regular_file(ec) || d.path().extension() != ".osu" || have.count(d.path().string())) continue;
+      MapEntry m;
+      std::string err;
+      if (!LoadBeatmap(d.path().string(), m.bm, &err)) continue;
+      maps.push_back(std::move(m));
+      added++;
+    }
+    if (added) {
+      Rebuild();
+      if (selIdx && !keep.empty())
+        for (int i = 0; i < (int)maps.size(); i++)
+          if (maps[i].bm.file == keep) { *selIdx = i; break; }
+    }
+    return added;
+  }
   bool ImportOsz(const std::string& osz) {
-    fs::path dest = fs::path(mapsDir) / fs::path(osz).stem();
-    fs::create_directories(dest);
-    std::string cmd = "unzip -o -q '" + osz + "' -d '" + dest.string() + "' >/dev/null 2>&1";
-    return system(cmd.c_str()) == 0;
+    std::string dir, err;
+    return net::InstallOsz(osz, mapsDir, 0, "", fs::path(osz).stem().string(), dir, err);
   }
 };
 

@@ -1,29 +1,14 @@
 // menu.hpp — main menu after lazer's ButtonSystem / MainMenu: the cookie in the centre, click it
 // to slide it left and reveal the Play / Edit / Browse / Exit strip, Play -> Solo opens song select.
 #pragma once
-#include "select.hpp"
+#include "multi.hpp"
 
 enum class MenuResult { Play, Exit };
 
 namespace menu {
-enum { ID_LOGO = 1, ID_PLAY, ID_EDIT, ID_BROWSE, ID_EXIT, ID_SOLO, ID_MULTI, ID_LIST, ID_BACKBTN, ID_IMPORT = 500 };
-enum class St { Initial, Top, Play, Browse };
+enum { ID_LOGO = 1, ID_PLAY, ID_EDIT, ID_BROWSE, ID_EXIT, ID_SOLO, ID_MULTI, ID_LIST, ID_BACKBTN };
+enum class St { Initial, Top, Play };
 
-inline std::vector<std::string> FindOsz() {
-  std::vector<std::pair<fs::file_time_type, std::string>> v;
-  const char* h = getenv("HOME");
-  std::error_code ec;
-  for (const char* d : {"/Downloads", "/Desktop"}) {
-    fs::path dir = std::string(h ? h : ".") + d;
-    if (!fs::exists(dir, ec)) continue;
-    for (auto& e : fs::directory_iterator(dir, ec))
-      if (e.is_regular_file(ec) && e.path().extension() == ".osz") v.push_back({e.last_write_time(ec), e.path().string()});
-  }
-  std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
-  std::vector<std::string> out;
-  for (auto& p : v) out.push_back(p.second);
-  return out;
-}
 }  // namespace menu
 
 inline MenuResult MainMenu(App& app) {
@@ -32,11 +17,30 @@ inline MenuResult MainMenu(App& app) {
   Smooth logoX, open;
   double t = 0, lastU = 1;
   std::vector<Hot> lastHot;
-  int hover = -1, listSel = 0;
-  std::vector<std::string> osz;
+  int hover = -1;
   std::string toast;
   double toastT = 0;
   int tip = rand() % 5;
+  // 4 = multiplayer lobby
+  auto multi = [&]() -> int {
+    MultiOut mo = MultiScreen(app);
+    app.input.SetFast(nullptr);
+    app.input.Clear();
+    app.pres.Invalidate();
+    app.lastFrame = 0;
+    return mo == MultiOut::Quit ? 2 : 0;
+  };
+  // 3 = the user asked for the beatmap browser
+  auto browse = [&]() -> int {
+    BrowseResult br = BrowseScreen(app);
+    app.input.SetFast(nullptr);
+    app.input.Clear();
+    app.pres.Invalidate();
+    app.lastFrame = 0;
+    if (br.out == BrowseOut::Quit) return 2;
+    if (br.out == BrowseOut::OpenInSelect) return 1;
+    return 0;
+  };
   static const char* tips[] = {
       "Tip: type to search in song select — artist, title, mapper, tags or difficulty name.",
       "Tip: F1 opens mod select. Easy, Hard Rock, Hidden and Autoplay are available.",
@@ -63,20 +67,12 @@ inline MenuResult MainMenu(App& app) {
           break;
         case ID_PLAY: st = St::Play; break;
         case ID_EDIT: toastMsg("The beatmap editor isn't available in the terminal (yet)."); break;
-        case ID_BROWSE: osz = FindOsz(); listSel = 0; st = St::Browse; break;
+        case ID_BROWSE: return 3;
         case ID_EXIT: return 2;
         case ID_SOLO: return 1;
-        case ID_MULTI: toastMsg("Multiplayer needs online services — not available offline."); break;
-        case ID_BACKBTN: st = st == St::Play || st == St::Browse ? St::Top : St::Initial; break;
-        default:
-          if (id >= ID_IMPORT) {
-            size_t i = id - ID_IMPORT;
-            if (i < osz.size()) {
-              if (app.ImportOsz(osz[i])) { app.ScanMaps(); toastMsg("Imported " + fs::path(osz[i]).stem().string()); }
-              else toastMsg("Import failed (is `unzip` installed?)");
-              st = St::Top;
-            }
-          }
+        case ID_MULTI: return 4;
+        case ID_BACKBTN: st = st == St::Play ? St::Top : St::Initial; break;
+        default: break;
       }
       return 0;
     };
@@ -87,6 +83,8 @@ inline MenuResult MainMenu(App& app) {
         if (!e.motion && !e.wheel && e.down && e.btn == 0) {
           int id = HitTestHot(lastHot, lastU, app.mx, app.my);
           int r = id > 0 ? activate(id) : 0;
+          if (r == 3) r = browse();
+          if (r == 4) r = multi();
           if (r == 1) return MenuResult::Play;
           if (r == 2) return MenuResult::Exit;
         }
@@ -107,14 +105,11 @@ inline MenuResult MainMenu(App& app) {
         else if (k == K_ESC) st = St::Initial;
       } else if (st == St::Play) {
         if (k == K_ENTER || k == 's' || k == 'S' || k == 'p' || k == 'P') return MenuResult::Play;
-        else if (k == 'm' || k == 'M') toastMsg("Multiplayer needs online services — not available offline.");
+        else if (k == 'm' || k == 'M') r = 4;
         else if (k == K_ESC) st = St::Top;
-      } else {  // browse
-        if (k == K_ESC) st = St::Top;
-        else if (k == K_UP && !osz.empty()) listSel = (listSel + (int)osz.size() - 1) % (int)osz.size();
-        else if (k == K_DOWN && !osz.empty()) listSel = (listSel + 1) % (int)osz.size();
-        else if (k == K_ENTER && !osz.empty()) activate(ID_IMPORT + listSel);
       }
+      if (r == 3) r = browse();
+      if (r == 4) r = multi();
       if (r == 1) return MenuResult::Play;
       if (r == 2) return MenuResult::Exit;
     }
@@ -133,7 +128,7 @@ inline MenuResult MainMenu(App& app) {
     const double beat = cur ? BeatPulse(*cur, app.preview.SongMs(), t) : 0;
 
     // button strip
-    if (o > 0.02 && st != St::Browse) {
+    if (o > 0.02) {
       const double sy0 = cy - 52, sy1 = cy + 52;
       f.BoxPaint(0, sy0, f.wu, sy1, [&](double x, double) {
         float k = (float)Clamp01((x - cx) / (f.wu * 0.4));
@@ -141,7 +136,7 @@ inline MenuResult MainMenu(App& app) {
       });
       struct B { int id; const char* icon; const char* label; RGB c; bool en; };
       std::vector<B> bs;
-      if (st == St::Play) bs = {{ID_SOLO, "◉", "Solo", Hex(0x6644cc), true}, {ID_MULTI, "◎", "Multi", Hex(0x5e3fba), false}, {ID_MULTI, "≡", "Playlists", Hex(0x5e3fba), false}, {ID_MULTI, "★", "Daily Challenge", Hex(0x5e3fba), false}};
+      if (st == St::Play) bs = {{ID_SOLO, "◉", "Solo", Hex(0x6644cc), true}, {ID_MULTI, "◎", "Multi", Hex(0x5e3fba), true}, {ID_EDIT + 100, "≡", "Playlists", Hex(0x5e3fba), false}, {ID_EDIT + 101, "★", "Daily Challenge", Hex(0x5e3fba), false}};
       else bs = {{ID_PLAY, "▶", "Play", Hex(0x6644cc), true}, {ID_EDIT, "✎", "Edit", Hex(0xeeaa00), true}, {ID_BROWSE, "≡", "Browse", Hex(0xa5cc00), true}, {ID_EXIT, "✕", "Exit", Hex(0xee3399), true}};
       const double bw = std::min(190.0, (f.wu - cx - lr - 90) / 4.0), bh = 92;
       double bx = cx + lr * 0.98 + (1 - o) * 80;
@@ -176,30 +171,6 @@ inline MenuResult MainMenu(App& app) {
       f.Shape(-20, y - 15, w, y + 15, 8, kShear, [&](double, double) { return Paint{col::Black, 0.5f}; });
       f.Text(24, y, "♪ ", app.pal.Highlight1(), T_BOLD);
       f.Text(24 + 2 * f.CellW(), y, s, col::White, T_BOLD);
-    }
-
-    // browse list
-    if (st == St::Browse) {
-      f.Box(0, 0, f.wu, f.hu, col::Black, 0.6f);
-      const double pw = std::min(760.0, f.wu - 80), px0 = (f.wu - pw) / 2, py0 = f.UY(6), py1 = f.hu - 80;
-      f.DimText(0.45f);
-      f.CutText(px0 - 40, py0, px0 + pw + 40, py1);
-      f.Shadow(px0, py0, px0 + pw, py1, 12, kShear, 12, col::Black, 0.6f);
-      f.Shape(px0, py0, px0 + pw, py1, 12, kShear, [&](double, double) { return Paint{app.pal.Background5(), 0.98f}; });
-      f.Text(px0 + 36, py0 + 30, "Import beatmaps", col::White, T_BOLD);
-      f.Text(px0 + 36, py0 + 52, osz.empty() ? "No .osz files found in ~/Downloads or ~/Desktop." : "Pick a downloaded .osz pack (Enter), Esc to go back.", app.pal.Light3(), 0);
-      for (size_t i = 0; i < osz.size() && i < 14; i++) {
-        const double ry0 = py0 + 80 + i * 36, ry1 = ry0 + 30;
-        const bool s = (int)i == listSel || hover == ID_IMPORT + (int)i;
-        f.Shape(px0 + 28, ry0, px0 + pw - 28, ry1, 8, kShear, [&](double, double) { return Paint{Mix(app.pal.Background3(), app.pal.Colour3(), s ? 0.55f : 0), 0.97f}; });
-        f.Text(px0 + 48, (ry0 + ry1) / 2, fs::path(osz[i]).filename().string(), col::White, s ? T_BOLD : 0, pw - 110);
-        f.AddHot(px0 + 28, ry0, px0 + pw - 28, ry1, ID_IMPORT + (int)i);
-      }
-      f.AddHot(0, 0, f.wu, f.hu, ID_LIST);
-      for (size_t i = 0; i < osz.size() && i < 14; i++) {
-        const double ry0 = py0 + 80 + i * 36;
-        f.AddHot(px0 + 28, ry0, px0 + pw - 28, ry0 + 30, ID_IMPORT + (int)i);
-      }
     }
 
     // footer tip + back button

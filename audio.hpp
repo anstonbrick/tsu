@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -18,10 +19,13 @@
 #include "clock.hpp"
 
 // Decode any audio file to 48 kHz stereo s16 via ffmpeg.
-inline bool LoadPcm(const std::string& path, std::vector<int16_t>& out) {
+// `tempo` != 1 time-stretches without changing pitch (DT / HT); atempo accepts 0.5..2.
+inline bool LoadPcm(const std::string& path, std::vector<int16_t>& out, double tempo = 1.0) {
   std::string cmd = "ffmpeg -v error -nostdin -i '";
   for (char c : path) { if (c == '\'') cmd += "'\\''"; else cmd += c; }
-  cmd += "' -f s16le -ac 2 -ar 48000 - 2>/dev/null";
+  cmd += "' ";
+  if (tempo != 1.0) { char b[64]; snprintf(b, sizeof b, "-af atempo=%.4f ", tempo); cmd += b; }
+  cmd += "-f s16le -ac 2 -ar 48000 - 2>/dev/null";
   FILE* p = popen(cmd.c_str(), "r");
   if (!p) return false;
   out.clear();
@@ -60,7 +64,7 @@ class Audio {
     haveOff_ = false;
     stop_ = false;
     wall0_ = NowS();
-    frozen_ = -leadInMs + userOffset_;
+    frozen_ = (-leadInMs + userOffset_) * rate_;
     dev_ = nullptr;
     if (enableDevice) {
       pa_sample_spec ss{PA_SAMPLE_S16LE, 48000, 2};
@@ -105,14 +109,25 @@ class Audio {
   bool Paused() const { return paused_; }
 
   void SetOffsetMs(double ms) { userOffset_ = ms; }
+  // Gameplay clock rate (DT 1.5 / HT 0.75): TimeMs() reports song-time ms; the PCM must be time-stretched to match.
+  void SetRate(double r) { rate_ = r; }
   void SetMusicGain(float g) { musicGain_ = g; }
 
   // Game time (ms) at wall-clock time `wall` (NowS()).
   double TimeMs(double wall) const {
     if (paused_) return frozen_;
-    if (!dev_) return (wall - wall0_) * 1000.0 - leadMs_ + userOffset_;
+    if (!dev_) return ((wall - wall0_) * 1000.0 - leadMs_ + userOffset_) * rate_;
     if (!haveOff_) return frozen_;  // device clock not synced yet (just started / just resumed)
-    return (wall + off_) * 1000.0 - leadMs_ + userOffset_;
+    return ((wall + off_) * 1000.0 - leadMs_ + userOffset_) * rate_;
+  }
+
+  // Play an arbitrary sample (48 kHz stereo s16) once; the shared_ptr keeps it alive while it mixes.
+  void PlaySample(std::shared_ptr<const std::vector<int16_t>> d, float gain) {
+    if (!d || d->empty()) return;
+    std::lock_guard<std::mutex> l(vmu_);
+    if (voices_.size() > 32) return;
+    const std::vector<int16_t>* raw = d.get();
+    voices_.push_back({raw, 0, gain, std::move(d)});
   }
 
   enum { HIT = 0, TICK = 1, SOFT = 2 };
@@ -128,6 +143,7 @@ class Audio {
     const std::vector<int16_t>* d;
     size_t pos;
     float gain;
+    std::shared_ptr<const std::vector<int16_t>> keep = nullptr;
   };
 
   void Loop() {
@@ -199,6 +215,7 @@ class Audio {
   std::atomic<long> frames_{0};
   std::atomic<double> off_{0}, frozen_{0}, userOffset_{0};
   std::atomic<float> musicGain_{0.55f};
+  double rate_ = 1.0;
   std::atomic<double> wall0_{0}, pauseWall_{0};
   std::mutex vmu_;
   std::vector<Voice> voices_;

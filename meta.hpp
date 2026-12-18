@@ -5,24 +5,26 @@
 #include <sys/stat.h>
 
 #include <ctime>
+#include <filesystem>
+#include <set>
 #include <map>
 #include <fstream>
 #include <sstream>
 
 #include "beatmap.hpp"
 
-inline double StarRating(const Beatmap& bm) {
+inline double StarRating(const Beatmap& bm, double rate = 1.0) {
   const auto& O = bm.objs;
   if (O.size() < 2) return 0;
   const double scale = 52.0 / std::max(1.0, bm.radius);
   double aim = 0, spd = 0;
   std::vector<double> aimPeaks, spdPeaks;
-  double sectionEnd = O[0].time + 400, aMax = 0, sMax = 0;
+  double sectionEnd = O[0].time + 400 * rate, aMax = 0, sMax = 0;
   for (size_t i = 1; i < O.size(); i++) {
     const HitObject& p = O[i - 1];
     const HitObject& c = O[i];
     if (c.kind == HitObject::Spinner || p.kind == HitObject::Spinner) continue;
-    const double delta = std::max(1.0, c.time - p.time), st = std::max(delta, 50.0);
+    const double delta = std::max(1.0, (c.time - p.time) / rate), st = std::max(delta, 50.0);
     double travel = p.kind == HitObject::Slider ? p.length * p.slides * scale * 0.5 : 0;
     double jump = Dist(p.EndPos(), c.pos) * scale;
     double aimV = std::pow(jump + travel * 0.4, 0.99) / st;
@@ -34,7 +36,7 @@ inline double StarRating(const Beatmap& bm) {
     while (c.time > sectionEnd) {
       aimPeaks.push_back(aMax); spdPeaks.push_back(sMax);
       aMax = sMax = 0;
-      sectionEnd += 400;
+      sectionEnd += 400 * rate;
     }
     aMax = std::max(aMax, aim);
     sMax = std::max(sMax, spd);
@@ -51,7 +53,7 @@ inline double StarRating(const Beatmap& bm) {
 }
 
 // ── mods ──
-enum Mod : unsigned { M_NF = 1, M_EZ = 2, M_HD = 4, M_HR = 8, M_AUTO = 16 };
+enum Mod : unsigned { M_NF = 1, M_EZ = 2, M_HD = 4, M_HR = 8, M_AUTO = 16, M_DT = 32, M_HT = 64 };
 struct ModInfo {
   unsigned bit;
   const char* acr;
@@ -62,13 +64,16 @@ struct ModInfo {
 inline const ModInfo* ModList(int& n) {
   static const ModInfo m[] = {
       {M_EZ, "EZ", "Easy", "Larger circles, more forgiving timing and slower approach.", 0.5},
-      {M_NF, "NF", "No Fail", "You can't fail. (HP never ends a run here either.)", 0.5},
+      {M_NF, "NF", "No Fail", "You can't fail, no matter what.", 0.5},
+      {M_HT, "HT", "Half Time", "Less zoom... the song plays at 0.75x speed.", 0.3},
       {M_HD, "HD", "Hidden", "Play with fading circles.", 1.06},
       {M_HR, "HR", "Hard Rock", "Everything just got a bit harder... and upside down.", 1.06},
+      {M_DT, "DT", "Double Time", "Zoom zoom... the song plays at 1.5x speed.", 1.12},
       {M_AUTO, "AT", "Autoplay", "Watch a perfect automated play through the song.", 1.0}};
-  n = 5;
+  n = 7;
   return m;
 }
+inline double ModRate(unsigned mods) { return (mods & M_DT) ? 1.5 : (mods & M_HT) ? 0.75 : 1.0; }
 inline double ModMultiplier(unsigned mods) {
   int n;
   const ModInfo* m = ModList(n);
@@ -99,6 +104,7 @@ inline Beatmap ApplyMods(const Beatmap& src, unsigned mods) {
       o.pos.y = 384 - o.pos.y;
       for (auto& c : o.ctrl) c.y = 384 - c.y;
       for (auto& p : o.drawPts) p.y = 384 - p.y;
+      for (auto& e : o.events) e.pos.y = 384 - e.pos.y;
       if (o.path) {
         o.path = std::make_shared<SliderPath>(*o.path);
         for (auto& p : o.path->pts) p.y = 384 - p.y;
@@ -106,6 +112,7 @@ inline Beatmap ApplyMods(const Beatmap& src, unsigned mods) {
     }
   }
   bm.DeriveDifficulty();
+  ApplyStacking(bm);
   return bm;
 }
 
@@ -120,7 +127,10 @@ struct ScoreRec {
   long when = 0;
   double ur = 0;
 };
-inline std::string ScoreKey(const Beatmap& b) { return b.artist + "|" + b.title + "|" + b.version + "|" + b.creator; }
+// Scores are keyed by the beatmap file's MD5 (osu!'s own identity). Before that they were keyed by
+// "artist|title|version|creator", which collides for two maps sharing those fields.
+inline std::string LegacyScoreKey(const Beatmap& b) { return b.artist + "|" + b.title + "|" + b.version + "|" + b.creator; }
+inline std::string ScoreKey(const Beatmap& b) { return b.md5.empty() ? LegacyScoreKey(b) : "md5:" + b.md5; }
 inline std::string ScoresPath() {
   const char* h = getenv("HOME");
   return std::string(h ? h : ".") + "/.local/share/terminal-osu/scores.tsv";
@@ -154,6 +164,42 @@ inline void SaveScore(const ScoreRec& r) {
   std::ofstream f(path, std::ios::app);
   f << r.key << '\t' << r.score << '\t' << r.acc << '\t' << r.combo << '\t' << r.n300 << '\t' << r.n100 << '\t' << r.n50 << '\t' << r.nMiss
     << '\t' << r.rank << '\t' << r.mods << '\t' << r.when << '\t' << r.ur << '\n';
+}
+
+// One-off, idempotent: rewrites old-style keys to MD5 keys for every library map whose old key is unambiguous
+// (two library maps sharing an old key can't be told apart, so those lines are left alone). Keeps a backup.
+inline int MigrateScoreKeys(const std::vector<const Beatmap*>& lib) {
+  std::map<std::string, std::string> to;
+  std::set<std::string> dup;
+  for (const Beatmap* b : lib) {
+    if (b->md5.empty()) continue;
+    const std::string lk = LegacyScoreKey(*b);
+    auto it = to.find(lk);
+    if (it == to.end()) to[lk] = ScoreKey(*b);
+    else if (it->second != ScoreKey(*b)) dup.insert(lk);
+  }
+  const std::string path = ScoresPath();
+  std::ifstream in(path);
+  if (!in) return 0;
+  std::vector<std::string> lines;
+  std::string line;
+  int changed = 0;
+  while (std::getline(in, line)) {
+    const size_t t = line.find('\t');
+    if (t != std::string::npos && line.compare(0, 4, "md5:") != 0) {
+      const std::string k = line.substr(0, t);
+      auto it = to.find(k);
+      if (it != to.end() && !dup.count(k)) { line = it->second + line.substr(t); changed++; }
+    }
+    lines.push_back(line);
+  }
+  in.close();
+  if (!changed) return 0;
+  std::error_code ec;
+  if (!std::filesystem::exists(path + ".pre-md5", ec)) std::filesystem::copy_file(path, path + ".pre-md5", ec);
+  std::ofstream out(path, std::ios::trunc);
+  for (auto& l : lines) out << l << '\n';
+  return changed;
 }
 
 // Best local score per beatmap (for the rank badge on carousel panels).

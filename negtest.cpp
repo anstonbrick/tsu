@@ -1,8 +1,9 @@
 #include <cstdio>
+#include "meta.hpp"
 #include "sim.hpp"
 // Sanity: a deliberately bad player must NOT get all 300s.
 int main(int argc,char**argv){
-  Beatmap bm; LoadBeatmap(argv[1],bm);
+  Beatmap bm0; LoadBeatmap(argv[1],bm0); Beatmap bm = ApplyMods(bm0, 0);
   for (int mode=0; mode<3; mode++) {
     Sim sim(bm); Autopilot ap(bm);
     // mode 0: presses 45ms late (should yield 100s); 1: cursor 60px off (misses); 2: never presses
@@ -20,6 +21,6 @@ int main(int argc,char**argv){
       sim.Advance(t);
     }
     auto&S=sim.stats();
-    printf("mode %d: 300=%d 100=%d 50=%d miss=%d acc=%.1f%% maxcombo=%d\n",mode,S.n300,S.n100,S.n50,S.nMiss,S.Accuracy()*100,S.maxCombo);
+    printf("mode %d: failed=%d (at %.0f ms) 300=%d 100=%d 50=%d miss=%d acc=%.1f%% maxcombo=%d\n",mode,(int)sim.Failed(),sim.FailTime(),S.n300,S.n100,S.n50,S.nMiss,S.Accuracy()*100,S.maxCombo);
   }
 }

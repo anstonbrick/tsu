@@ -11,6 +11,8 @@
 
 #include <ftxui/screen/terminal.hpp>
 
+#include "hitsound.hpp"
+#include "online.hpp"
 #include "playinput.hpp"
 #include "results.hpp"
 #include "select.hpp"
@@ -40,7 +42,7 @@ static void Loading(App& app, const Beatmap& bm, const std::string& msg) {
   app.Present();
 }
 
-static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
+static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::MultiCtx* mc = nullptr) {
   RunResult res;
   res.mods = mods & ~M_AUTO;
   res.autoplay = mods & M_AUTO;
@@ -48,23 +50,42 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
   app.preview.Stop();
   Loading(app, orig, "loading [" + orig.version + "] …");
   const Beatmap bm = ApplyMods(orig, mods);
-  std::vector<int16_t> music, hit;
-  if (!LoadPcm(bm.dir + "/" + bm.audioFile, music)) {
+  const double rate = ModRate(mods);  // DT / HT: the song is time-stretched and the clock reports song time
+  std::vector<int16_t> music;
+  if (!LoadPcm(bm.dir + "/" + bm.audioFile, music, rate)) {
     Loading(app, bm, "couldn't decode audio: " + bm.audioFile);
     usleep(1500000);
     return res;
   }
-  for (const char* n : {"normal-hitnormal.wav", "soft-hitnormal.wav", "normal-hitnormal.mp3"})
-    if (fs::exists(bm.dir + "/" + n) && LoadPcm(bm.dir + "/" + n, hit)) break;
+  HitSounds hs;
+  Loading(app, orig, "loading hitsounds …");
+  hs.Prepare(bm);
 
-  const double lead = std::max(2000.0, bm.preempt + 600 - bm.objs[0].time);
+  if (mc) {  // multiplayer: everyone starts together, at the server's go time
+    for (double left; (left = mc->startAt - NowS()) > 0;) {
+      char b[48];
+      snprintf(b, sizeof b, "starting in %d …  (Esc to leave)", (int)std::ceil(left));
+      Loading(app, orig, b);
+      InEvent ev;
+      while (app.input.Pop(ev))
+        if (ev.kind == InEvent::KEY && ev.ev != 3 && ev.key == K_ESC) {
+          res.out = Outcome::Quit;
+          mc->report(Stats{}, true);
+          return res;
+        }
+      usleep(50000);
+    }
+  }
+  const double lead = std::max(2000.0, (bm.preempt + 600 - bm.objs[0].time) / rate);
   Audio audio;
   audio.SetOffsetMs(app.offsetMs);
-  audio.Start(std::move(music), lead, std::move(hit), !app.noAudio);
+  audio.SetRate(rate);
+  audio.Start(std::move(music), lead, {}, !app.noAudio);
 
   Sim sim(bm);
   Autopilot ap(bm);
-  sim.SetSound([&](int s) { audio.Click(s == S_TICK ? Audio::TICK : s == S_SOFT ? Audio::SOFT : Audio::HIT); });
+  sim.SetNoFail((mods & M_NF) || autoplay || mc);  // multiplayer: everybody finishes
+  sim.SetSound([&](const SoundEvt& e) { hs.Play(audio, e); });
 
   app.Resize();
   Session sess{&sim, &audio, &app.L, autoplay, app.caps.kittyKeys};
@@ -94,6 +115,9 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
   po.offsetMs = app.offsetMs;
   po.mult = ModMultiplier(mods);
   po.bg = &app.Backdrop(orig);
+  std::vector<online::LiveRow> live;
+  double lastReport = 0;
+  if (mc) po.live = &live;
   VideoBg video;
   if (!orig.videoFile.empty() && !app.noVideo && video.Open(orig.dir + "/" + orig.videoFile, orig.videoOffset)) po.video = &video;
   po.pixAspect = app.SubPixelAspect();
@@ -105,9 +129,10 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
 
   const double frameDur = 1.0 / app.fps;
   double next = NowS();
-  bool paused = false;
+  bool paused = false, failed = false;
   const double endT = bm.LengthMs() + 800;
   auto setPause = [&](bool p) {
+    if (failed && !p) return;  // a failed run can't be resumed
     paused = p;
     sess.paused = p;
     audio.Pause(p);
@@ -130,7 +155,7 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
         app.MousePx(e, app.mx, app.my);
         if (paused && !e.motion && !e.wheel && e.down && e.btn == 0) {
           int id = HitTestHot(lastHot, lastU, app.mx, app.my);
-          if (id == 10) setPause(false);
+          if (id == 10 && !failed) setPause(false);
           else if (id == 11) { res.out = Outcome::Retry; goto done; }
           else if (id == 12) { res.out = Outcome::Quit; goto done; }
         }
@@ -138,10 +163,14 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
       }
       if (e.ev == 3) continue;
       if ((e.mods & 4) && e.key == 'c') { res.out = Outcome::Quit; goto done; }
-      if (e.key == K_ESC) setPause(!paused);
-      else if (paused) {
-        if (e.key == K_UP) pauseSel = (pauseSel + 2) % 3;
-        else if (e.key == K_DOWN || e.key == K_TAB) pauseSel = (pauseSel + 1) % 3;
+      if (e.key == K_ESC) {
+        if (mc) { res.out = Outcome::Quit; goto done; }  // no pausing in multiplayer: Esc forfeits
+        if (failed) { res.out = Outcome::Quit; goto done; }
+        setPause(!paused);
+      } else if (paused) {
+        const int lo = failed ? 1 : 0;  // failed: only Retry / Quit
+        if (e.key == K_UP) pauseSel = pauseSel - 1 < lo ? 2 : pauseSel - 1;
+        else if (e.key == K_DOWN || e.key == K_TAB) pauseSel = pauseSel + 1 > 2 ? lo : pauseSel + 1;
         else if (e.key == K_ENTER || e.key == K_SPACE) {
           if (pauseSel == 0) setPause(false);
           else { res.out = pauseSel == 1 ? Outcome::Retry : Outcome::Quit; goto done; }
@@ -149,6 +178,7 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
         else if (e.key == 'r' || e.key == 'R') { res.out = Outcome::Retry; goto done; }
       }
     }
+    bool needFreeze = false;
     {
       const double gt = audio.TimeMs(NowS());
       std::lock_guard<std::mutex> sl(sim.mu);
@@ -157,16 +187,22 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
         for (int b = 0; b < 2; b++)
           if (sess.releaseAt[b] > 0 && gt >= sess.releaseAt[b]) { sim.SetKey(gt, b, false); sess.releaseAt[b] = -1; }
         sim.Advance(gt);
+        if (sim.Failed() && !failed) { failed = true; needFreeze = true; }  // health hit zero
         trail.push_back(sim.cursor());
         if (trail.size() > 7) trail.pop_front();
+        if (mc && NowS() - lastReport > 0.25) {
+          lastReport = NowS();
+          mc->report(sim.stats(), false);
+        }
       }
+      if (mc) live = mc->board();
       trailv.assign(trail.begin(), trail.end());
       Frame f(app.cv, *app.scr, app.avg, app.L);
       DrawPlay(f, sim, gt, po, &trailv);
       if (paused) {
         char b[96];
         snprintf(b, sizeof b, "%s [%s]", bm.title.c_str(), bm.version.c_str());
-        DrawPause(app, f, pauseSel, hover, b);
+        DrawPause(app, f, pauseSel, hover, b, failed);
       }
       f.End();
       lastHot = f.hot;
@@ -174,6 +210,7 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods) {
       hover = paused && app.mx >= 0 ? HitTestHot(f.hot, f.u, app.mx, app.my) : -1;
       if (!paused && sim.AllDone() && gt > endT) { res.out = Outcome::Finished; break; }
     }
+    if (needFreeze) { setPause(true); pauseSel = 1; }  // outside the sim lock: setPause takes it itself
     app.Present();
     next += frameDur;
     double now = NowS();
@@ -195,6 +232,7 @@ done:
   }
   res.w300 = bm.w300; res.w100 = bm.w100; res.w50 = bm.w50;
   res.score = (long)(res.stats.score * po.mult);
+  if (mc) { Stats fin = res.stats; fin.score = res.score; mc->report(fin, true); }
   audio.Stop();
   return res;
 }
@@ -205,6 +243,7 @@ static int Dump(const std::string& mapPath, double tms, int cols, int rows, doub
   Beatmap bm;
   std::string err;
   if (!LoadBeatmap(mapPath, bm, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  bm = ApplyMods(bm, 0);
   Layout L;
   L.cols = cols; L.rows = rows; L.cw = cw; L.ch = ch;
   L.hudTop = 3; L.hudBottom = 3;
@@ -243,6 +282,7 @@ static int Bench(const std::string& mapPath, double fromMs, int frames, int cols
   Beatmap bm;
   std::string err;
   if (!LoadBeatmap(mapPath, bm, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  bm = ApplyMods(bm, 0);
   Layout L;
   L.cols = cols; L.rows = rows; L.cw = cw; L.ch = ch;
   L.hudTop = 3; L.hudBottom = 3;
@@ -297,7 +337,7 @@ int main(int argc, char** argv) {
   double dcw = 10, dch = 20;
   std::vector<std::string> imports;
   bool autoFlag = false;
-  bool startSelect = false;
+  bool startBrowse = false, startMulti = false, startSelect = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto need = [&]() -> std::string {
@@ -309,6 +349,8 @@ int main(int argc, char** argv) {
              "  --maps DIR        beatmap library (default: <exe dir>/maps)\n"
              "  --auto            start with autoplay on\n"
              "  --select          skip the main menu, open song select\n"
+             "  --browse          open the online beatmap browser first\n"
+             "  --multi           open the multiplayer lobby first\n"
              "  --no-audio        silent (wall-clock timing)\n"
              "  --fps N           render rate (default 60)\n"
              "  --offset MS       visual offset\n"
@@ -318,6 +360,8 @@ int main(int argc, char** argv) {
     } else if (a == "--maps") app.mapsDir = need();
     else if (a == "--auto") autoFlag = true;
     else if (a == "--select") startSelect = true;
+    else if (a == "--browse") startBrowse = true;
+    else if (a == "--multi") startMulti = true;
     else if (a == "--no-audio") app.noAudio = true;
     else if (a == "--no-video") app.noVideo = true;
     else if (a == "--fps") app.fps = std::max(10, atoi(need().c_str()));
@@ -342,6 +386,11 @@ int main(int argc, char** argv) {
   }
 
   app.ScanMaps();
+  {
+    std::vector<const Beatmap*> lib;
+    for (auto& m : app.maps) lib.push_back(&m.bm);
+    MigrateScoreKeys(lib);
+  }
   RefreshBestScores();
   if (!term::Enter(app.caps)) {
     fprintf(stderr, "tsu needs an interactive terminal (kitty recommended).\n");
@@ -377,6 +426,15 @@ int main(int argc, char** argv) {
 
   bool quit = false;
   bool inSelect = startSelect || direct;
+  g_playHook = [](App& a, const Beatmap& bm, unsigned mods, online::MultiCtx* mc) { return RunGame(a, bm, mods, mc); };
+  if (startMulti) {
+    if (MultiScreen(app) == MultiOut::Quit) quit = true;
+  }
+  if (startBrowse) {
+    BrowseResult br = BrowseScreen(app);
+    if (br.out == BrowseOut::Quit) quit = true;
+    else if (br.out == BrowseOut::OpenInSelect) inSelect = true;
+  }
   while (!quit) {
     if (!inSelect) {
       MenuResult mr = MainMenu(app);
@@ -394,6 +452,7 @@ int main(int argc, char** argv) {
     do {
       retry = false;
       const Beatmap& bm = app.maps[c.mapIdx].bm;
+      { std::lock_guard<std::mutex> l(lb::Last().mu); lb::Last().text.clear(); }
       RunResult r = RunGame(app, bm, app.mods);
       if (r.out == Outcome::Quit) break;
       if (r.out == Outcome::Retry) { retry = true; continue; }
@@ -408,6 +467,7 @@ int main(int argc, char** argv) {
         sr.rank = r.stats.Rank(r.anyMiss); sr.mods = r.mods; sr.when = (long)time(nullptr); sr.ur = ComputeUR(r.errs).ur;
         SaveScore(sr);
         RefreshBestScores();
+        if (!(r.mods & M_AUTO)) lb::Submit(bm.md5, sr);  // tsu server only, if one is configured
       }
       retry = ResultsScreen(app, bm, r, localRank);
     } while (retry);

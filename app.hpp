@@ -33,6 +33,7 @@ inline double StarsFor(const MapEntry& m, unsigned mods) {
 struct MapSet {
   std::string dir, title, artist, creator, source, tags;
   std::vector<int> maps;  // indices into App::maps, ascending star rating
+  long added = 0;         // when the folder appeared (its modification time), for "Date Added"
 };
 
 // User settings (settings screen); persisted in the conf file next to the visual offset.
@@ -73,6 +74,7 @@ struct App {
   std::vector<MapEntry> maps;
   std::vector<MapSet> sets;
   std::string mapsDir, confPath;
+  std::set<std::string> favs;  // favourite beatmap folders (names)
   Palette pal;
   Preview preview;
   double offsetMs = 0;
@@ -275,13 +277,54 @@ struct App {
         MapSet s;
         s.dir = maps[i].bm.dir; s.title = maps[i].bm.title; s.artist = maps[i].bm.artist;
         s.creator = maps[i].bm.creator; s.source = maps[i].bm.source; s.tags = maps[i].bm.tags;
+        std::error_code ec;
+        const auto ft = fs::last_write_time(s.dir, ec);
+        if (!ec) s.added = (long)std::chrono::duration_cast<std::chrono::seconds>(
+            (ft - fs::file_time_type::clock::now()) + std::chrono::system_clock::now().time_since_epoch()).count();
         sets.push_back(s);
       }
       maps[i].set = (int)sets.size() - 1;
       sets.back().maps.push_back(i);
     }
   }
+  // ── favourites: a plain list of folder names ──
+  static std::string FavPath() {
+    const char* h = getenv("HOME");
+    return std::string(h ? h : ".") + "/.local/share/terminal-osu/favourites.txt";
+  }
+  bool IsFav(const MapSet& s) const { return favs.count(fs::path(s.dir).filename().string()) > 0; }
+  void ToggleFav(const MapSet& s) {
+    const std::string n = fs::path(s.dir).filename().string();
+    if (!favs.erase(n)) favs.insert(n);
+    std::error_code ec;
+    fs::create_directories(fs::path(FavPath()).parent_path(), ec);
+    std::ofstream o(FavPath(), std::ios::trunc);
+    for (auto& f : favs) o << f << '\n';
+  }
+  void LoadFavs() {
+    favs.clear();
+    std::ifstream in(FavPath());
+    for (std::string l; std::getline(in, l);) if (!l.empty()) favs.insert(l);
+  }
+  // Deletes a beatmap folder from disk (only ever inside the maps directory) and drops it from the library.
+  bool DeleteSet(int setIdx, std::string* err = nullptr) {
+    if (setIdx < 0 || setIdx >= (int)sets.size()) return false;
+    std::error_code ec;
+    const fs::path dir = fs::weakly_canonical(sets[setIdx].dir, ec), root = fs::weakly_canonical(mapsDir, ec);
+    const std::string d = dir.string(), r = root.string();
+    if (r.empty() || d.size() <= r.size() + 1 || d.compare(0, r.size(), r) != 0 || d[r.size()] != '/') {
+      if (err) *err = "refusing to delete outside the maps folder";
+      return false;
+    }
+    fs::remove_all(dir, ec);
+    if (ec) { if (err) *err = ec.message(); return false; }
+    const std::string gone = sets[setIdx].dir;
+    maps.erase(std::remove_if(maps.begin(), maps.end(), [&](const MapEntry& m) { return m.bm.dir == gone; }), maps.end());
+    Rebuild();
+    return true;
+  }
   void ScanMaps() {
+    LoadFavs();
     maps.clear();
     if (fs::exists(mapsDir))
       for (auto& d : fs::recursive_directory_iterator(mapsDir)) {

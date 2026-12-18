@@ -143,7 +143,7 @@ def mouse_motion(r, x0, y0, x1, y1, n=40, dt=0.004):
 def main():
     scen, out = sys.argv[1], sys.argv[2]
     extra = sys.argv[3:]
-    if scen in ('select', 'scroll', 'replay', 'settings', 'mods', 'search', 'game', 'results'):
+    if scen in ('select', 'scroll', 'replay', 'filters', 'delete', 'settings', 'mods', 'search', 'game', 'results'):
         extra = ['--select'] + extra
     if scen in ('browse', 'browse_dl'):
         extra = ['--browse'] + extra
@@ -201,6 +201,17 @@ def main():
         r.wait(float(os.environ.get('RUN_WAIT', '48'))); r.snap('results')
         r.send('\x1b[119u'); r.wait(6.0); r.snap('replay_play')
         r.wait(float(os.environ.get('RUN_WAIT', '48'))); r.snap('replay_results')
+    elif scen == 'filters':   # search filters, grouping, favourites
+        for ch in 'stars>3.5': r.send(f'\x1b[{ord(ch)}u'); r.wait(0.05)
+        r.wait(0.8); r.snap('stars')
+        r.send('\x1b[103;5u'); r.wait(0.6); r.send('\x1b[103;5u'); r.wait(0.8); r.snap('group')   # Ctrl+G x2 -> Title initials
+        r.send('\x1b[102;5u'); r.wait(0.8); r.snap('fav')                                          # Ctrl+F
+        r.send('\x1b[57349u'); r.wait(0.6)
+        r.send('\x1b[3~'); r.wait(0.8); r.snap('delete')                                           # Delete -> confirm dialog
+        r.send('\x1b[27u'); r.wait(0.4)
+    elif scen == 'delete':    # run with --maps <scratch copy>: Delete then Y removes the set from disk
+        r.send('\x1b[3~'); r.wait(0.6); r.snap('ask')
+        r.send('y'); r.wait(1.0); r.snap('deleted')
     elif scen == 'skip':   # args: map path --auto ; checks the intro skip
         r.wait(1.2); r.snap('before')
         r.send('\x1b[32u'); r.wait(0.8); r.snap('after_skip')

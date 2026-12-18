@@ -13,7 +13,7 @@
 struct SelMem {
   int mapIdx = 0;
   std::string query;
-  int sort = 0;
+  int sort = 0, group = 0;
 };
 inline SelMem g_selMem;
 
@@ -25,32 +25,15 @@ struct SelResult {
 
 namespace sel {
 
-enum Ids : int { ID_BACK = 1, ID_MODS, ID_RANDOM, ID_OPTIONS, ID_LOGO, ID_SORT, ID_SEARCH, ID_SET = 1000, ID_DIFF = 2000, ID_MODCARD = 3000, ID_MODCLOSE = 3900, ID_SCORE = 4000 };
+enum Ids : int { ID_BACK = 1, ID_MODS, ID_RANDOM, ID_OPTIONS, ID_LOGO, ID_SORT, ID_SEARCH, ID_GROUP, ID_FAV, ID_DELYES, ID_DELNO, ID_SET = 1000, ID_DIFF = 2000, ID_MODCARD = 3000, ID_MODCLOSE = 3900, ID_SCORE = 4000 };
 
-inline const char* kSortNames[] = {"Artist", "Title", "Difficulty", "Mapper"};
+inline const char* kSortNames[] = {"Artist", "Title", "Difficulty", "Mapper", "Date Added", "BPM", "Length", "Rank"};
+inline const char* kGroupNames[] = {"None", "Artist", "Title", "Mapper", "Difficulty", "BPM", "Length", "Date Added", "Rank", "Favourites"};
+inline constexpr int kNumSorts = 8, kNumGroups = 10;
 
 inline std::string Lower(std::string s) {
   for (auto& c : s) c = (char)tolower((unsigned char)c);
   return s;
-}
-
-inline bool Matches(const App& app, const MapSet& s, const std::vector<std::string>& toks) {
-  if (toks.empty()) return true;
-  std::string hay = Lower(s.title + " " + s.artist + " " + s.creator + " " + s.source + " " + s.tags);
-  for (int mi : s.maps) hay += " " + Lower(app.maps[mi].bm.version);
-  for (auto& t : toks)
-    if (hay.find(t) == std::string::npos) return false;
-  return true;
-}
-
-inline std::string Commas(long v) {
-  std::string s = std::to_string(v), o;
-  int n = 0;
-  for (int i = (int)s.size() - 1; i >= 0; i--) {
-    o.insert(o.begin(), s[i]);
-    if (++n % 3 == 0 && i > 0) o.insert(o.begin(), ',');
-  }
-  return o;
 }
 
 struct Moded {
@@ -70,8 +53,151 @@ inline Moded ModedDiff(const Beatmap& b, unsigned mods) {
   return m;
 }
 
+// ── search: plain words plus filters such as  stars>5  ar=9  bpm>=180  length<120  is:fav  rank=s  artist=camellia ──
+enum class Fld { Stars, Ar, Cs, Od, Hp, Bpm, Length, Is, Rank, Artist, Title, Creator, Diff, Source, Tag };
+struct Cond {
+  Fld f = Fld::Stars;
+  int op = 0;  // 0 =  1 <  2 <=  3 >  4 >=  5 !=
+  double num = 0, tol = 0.005;
+  std::string str;
+};
+struct Query {
+  std::vector<std::string> words;
+  std::vector<Cond> conds;
+};
+
+inline bool ParseNum(const std::string& v, Fld f, double& out, double& tol) {
+  if (v.empty()) return false;
+  size_t dot = v.find('.');
+  tol = 0.5 * std::pow(10.0, dot == std::string::npos ? 0 : -(double)(v.size() - dot - 1));
+  if (f == Fld::Length) {  // 3:20, 200, 200s, 3m
+    const size_t c = v.find(':');
+    char* end = nullptr;
+    if (c != std::string::npos) { out = atof(v.substr(0, c).c_str()) * 60 + atof(v.substr(c + 1).c_str()); tol = 0.5; return true; }
+    out = strtod(v.c_str(), &end);
+    if (end == v.c_str()) return false;
+    if (*end == 'm') out *= 60;
+    tol = 0.5;
+    return true;
+  }
+  char* end = nullptr;
+  out = strtod(v.c_str(), &end);
+  return end != v.c_str() && *end == 0;
+}
+
+inline Query ParseQuery(const std::string& text) {
+  Query q;
+  std::vector<std::string> toks;
+  std::string cur;
+  bool quoted = false;
+  for (char c : text) {
+    if (c == '"') { quoted = !quoted; continue; }
+    if (c == ' ' && !quoted) { if (!cur.empty()) toks.push_back(cur); cur.clear(); }
+    else cur += c;
+  }
+  if (!cur.empty()) toks.push_back(cur);
+  static const std::map<std::string, Fld> keys = {
+      {"stars", Fld::Stars}, {"star", Fld::Stars}, {"sr", Fld::Stars}, {"ar", Fld::Ar}, {"cs", Fld::Cs}, {"od", Fld::Od}, {"hp", Fld::Hp},
+      {"bpm", Fld::Bpm}, {"length", Fld::Length}, {"len", Fld::Length}, {"is", Fld::Is}, {"rank", Fld::Rank},
+      {"artist", Fld::Artist}, {"title", Fld::Title}, {"creator", Fld::Creator}, {"mapper", Fld::Creator}, {"author", Fld::Creator},
+      {"diff", Fld::Diff}, {"difficulty", Fld::Diff}, {"version", Fld::Diff}, {"source", Fld::Source}, {"tag", Fld::Tag}, {"tags", Fld::Tag}};
+  for (const std::string& raw : toks) {
+    const std::string t = Lower(raw);
+    const size_t p = t.find_first_of("<>=!:");
+    if (p == std::string::npos || p == 0) { q.words.push_back(t); continue; }
+    auto kit = keys.find(t.substr(0, p));
+    if (kit == keys.end()) { q.words.push_back(t); continue; }
+    size_t e = p;
+    int op = 0;
+    if (t[e] == '<') { op = 1; e++; if (e < t.size() && t[e] == '=') { op = 2; e++; } }
+    else if (t[e] == '>') { op = 3; e++; if (e < t.size() && t[e] == '=') { op = 4; e++; } }
+    else if (t[e] == '!') { if (e + 1 < t.size() && t[e + 1] == '=') { op = 5; e += 2; } else { q.words.push_back(t); continue; } }
+    else if (t[e] == '=') { e++; if (e < t.size() && t[e] == '=') e++; }
+    else e++;  // ':'
+    const std::string val = t.substr(e);
+    if (val.empty()) continue;  // still typing "stars>" — do not filter yet
+    Cond c;
+    c.f = kit->second;
+    c.op = op;
+    const bool numeric = c.f <= Fld::Length;
+    if (numeric) { if (!ParseNum(val, c.f, c.num, c.tol)) continue; }
+    else c.str = val;
+    q.conds.push_back(c);
+  }
+  return q;
+}
+
+inline bool HasText(const Query& q, const MapSet& s, const App& app) {
+  if (q.words.empty()) return true;
+  std::string hay = Lower(s.title + " " + s.artist + " " + s.creator + " " + s.source + " " + s.tags);
+  for (int mi : s.maps) hay += " " + Lower(app.maps[mi].bm.version);
+  for (auto& w : q.words)
+    if (hay.find(w) == std::string::npos) return false;
+  return true;
+}
+
+// Does this difficulty satisfy every filter? (AR/CS/OD/HP/stars/BPM/length are shown as they play with the chosen mods.)
+inline bool MapPasses(const Query& q, const App& app, const MapSet& set, const MapEntry& m) {
+  const Beatmap& b = m.bm;
+  const double rate = ModRate(app.mods);
+  for (const Cond& c : q.conds) {
+    if (c.f <= Fld::Length) {
+      double v = 0;
+      switch (c.f) {
+        case Fld::Stars: v = StarsFor(m, app.mods); break;
+        case Fld::Ar: v = ModedDiff(b, app.mods).ar; break;
+        case Fld::Cs: v = ModedDiff(b, app.mods).cs; break;
+        case Fld::Od: v = ModedDiff(b, app.mods).od; break;
+        case Fld::Hp: v = ModedDiff(b, app.mods).hp; break;
+        case Fld::Bpm: v = b.bpm * rate; break;
+        default: v = b.LengthMs() / 1000.0 / rate; break;
+      }
+      bool ok = true;
+      switch (c.op) {
+        case 0: ok = std::fabs(v - c.num) <= c.tol; break;
+        case 1: ok = v < c.num; break;
+        case 2: ok = v <= c.num + c.tol; break;
+        case 3: ok = v > c.num; break;
+        case 4: ok = v >= c.num - c.tol; break;
+        default: ok = std::fabs(v - c.num) > c.tol; break;
+      }
+      if (!ok) return false;
+      continue;
+    }
+    bool ok = true;
+    if (c.f == Fld::Is) {
+      const bool played = BestScores().count(ScoreKey(b)) > 0;
+      if (c.str == "fav" || c.str == "favourite" || c.str == "favorite" || c.str == "favourites") ok = app.IsFav(set);
+      else if (c.str == "played") ok = played;
+      else if (c.str == "unplayed" || c.str == "new") ok = !played;
+    } else if (c.f == Fld::Rank) {
+      auto it = BestScores().find(ScoreKey(b));
+      ok = it != BestScores().end() && Lower(it->second.rank) == c.str;
+    } else {
+      const std::string& hay = c.f == Fld::Artist ? b.artist : c.f == Fld::Title ? b.title : c.f == Fld::Creator ? b.creator
+                               : c.f == Fld::Diff ? b.version : c.f == Fld::Source ? b.source : b.tags;
+      ok = Lower(hay).find(c.str) != std::string::npos;
+    }
+    if (c.op == 5) ok = !ok;
+    if (!ok) return false;
+  }
+  return true;
+}
+
+inline std::string Commas(long v) {
+  std::string s = std::to_string(v), o;
+  int n = 0;
+  for (int i = (int)s.size() - 1; i >= 0; i--) {
+    o.insert(o.begin(), s[i]);
+    if (++n % 3 == 0 && i > 0) o.insert(o.begin(), ',');
+  }
+  return o;
+}
+
 struct View {
-  std::vector<int> sets;  // filtered + sorted indices into App::sets
+  std::vector<int> sets;          // filtered + sorted + grouped indices into App::sets
+  std::vector<int> firstDiff;     // per entry: the first difficulty that passes the filters
+  std::vector<std::string> group; // per entry: its group heading ("" = ungrouped)
 };
 
 }  // namespace sel
@@ -80,7 +206,11 @@ struct SelectScreenState {
   sel::View view;
   int vSet = 0, diff = 0;  // selected position in view / difficulty within set
   std::string query;
-  int sortMode = 0;
+  int sortMode = 0, groupMode = 0;
+  sel::Query q;      // parsed search
+  int matchMaps = 0; // difficulties passing the filters
+  bool confirmDel = false;  // asking before deleting the selected beatmap
+  std::string toast; double toastT = 0;
   Smooth scroll;
   bool modsOpen = false;
   int modCursor = 0;
@@ -95,38 +225,94 @@ struct SelectScreenState {
 };
 
 inline void RebuildView(App& app, SelectScreenState& st, int keepMapIdx) {
-  std::vector<std::string> toks;
-  {
-    std::string cur, q = sel::Lower(st.query);
-    for (char c : q) {
-      if (c == ' ') { if (!cur.empty()) toks.push_back(cur); cur.clear(); }
-      else cur += c;
-    }
-    if (!cur.empty()) toks.push_back(cur);
-  }
-  st.view.sets.clear();
-  for (int i = 0; i < (int)app.sets.size(); i++)
-    if (sel::Matches(app, app.sets[i], toks)) st.view.sets.push_back(i);
-  auto key = [&](int si) {
-    const MapSet& s = app.sets[si];
-    switch (st.sortMode) {
-      case 1: return sel::Lower(s.title);
-      case 3: return sel::Lower(s.creator) + sel::Lower(s.title);
-      case 2: { char b[32]; snprintf(b, sizeof b, "%08.3f", app.maps[s.maps.back()].stars); return std::string(b); }
-      default: return sel::Lower(s.artist) + sel::Lower(s.title);
-    }
+  const sel::Query q = sel::ParseQuery(st.query);
+  st.q = q;
+  st.matchMaps = 0;
+  struct Row { int si, fd; std::string gk, gl, sk; };
+  std::vector<Row> rows;
+  const long now = (long)time(nullptr);
+  auto num = [](double v, bool desc = false) {  // sortable text for a number
+    char b[40];
+    snprintf(b, sizeof b, "%016.4f", desc ? 1e11 - v : v);
+    return std::string(b);
   };
-  std::stable_sort(st.view.sets.begin(), st.view.sets.end(), [&](int a, int b) { return key(a) < key(b); });
-  st.vSet = 0; st.diff = 0;
+  auto initial = [](const std::string& t) {
+    const char c = t.empty() ? '#' : (char)toupper((unsigned char)t[0]);
+    return std::string(1, isalpha((unsigned char)c) ? c : '#');
+  };
+  auto rankIdx = [](const std::string& r) { return r == "SS" || r == "SSH" ? 0 : r == "S" || r == "SH" ? 1 : r == "A" ? 2 : r == "B" ? 3 : r == "C" ? 4 : r == "D" ? 5 : 9; };
+  static const char* kRankNames[] = {"SS", "S", "A", "B", "C", "D", "", "", "", "Unplayed"};
+  for (int i = 0; i < (int)app.sets.size(); i++) {
+    const MapSet& s = app.sets[i];
+    if (!sel::HasText(q, s, app)) continue;
+    int fd = -1;
+    for (int d = 0; d < (int)s.maps.size() && fd < 0; d++)
+      if (sel::MapPasses(q, app, s, app.maps[s.maps[d]])) fd = d;
+    if (fd < 0) continue;
+    for (int d = fd; d < (int)s.maps.size(); d++) st.matchMaps += sel::MapPasses(q, app, s, app.maps[s.maps[d]]);
+    // set-level numbers (hardest difficulty / first BPM / longest map / best rank)
+    const double stars = app.maps[s.maps.back()].stars, bpm = app.maps[s.maps.front()].bm.bpm;
+    double len = 0;
+    int best = 9;
+    for (int mi : s.maps) {
+      len = std::max(len, app.maps[mi].bm.LengthMs() / 1000.0);
+      auto it = BestScores().find(ScoreKey(app.maps[mi].bm));
+      if (it != BestScores().end()) best = std::min(best, rankIdx(it->second.rank));
+    }
+    Row r{i, fd, "", "", ""};
+    switch (st.sortMode) {
+      case 1: r.sk = sel::Lower(s.title); break;
+      case 2: r.sk = num(stars); break;
+      case 3: r.sk = sel::Lower(s.creator) + sel::Lower(s.title); break;
+      case 4: r.sk = num((double)s.added, true); break;
+      case 5: r.sk = num(bpm); break;
+      case 6: r.sk = num(len); break;
+      case 7: r.sk = num(best); break;
+      default: r.sk = sel::Lower(s.artist) + sel::Lower(s.title);
+    }
+    char b[64];
+    switch (st.groupMode) {
+      case 1: r.gl = initial(s.artist); r.gk = r.gl; break;
+      case 2: r.gl = initial(s.title); r.gk = r.gl; break;
+      case 3: r.gl = s.creator; r.gk = sel::Lower(s.creator); break;
+      case 4: { const int n = (int)std::floor(stars); snprintf(b, sizeof b, n >= 10 ? "10+ stars" : "%d - %d stars", n, n + 1); r.gl = b; r.gk = num(n); break; }
+      case 5: { const int n = bpm < 60 ? 0 : bpm >= 300 ? 12 : (int)((bpm - 60) / 20) + 1;
+                if (n == 0) r.gl = "Under 60 BPM"; else if (n == 12) r.gl = "300+ BPM"; else { snprintf(b, sizeof b, "%d - %d BPM", 40 + n * 20, 60 + n * 20); r.gl = b; }
+                r.gk = num(n); break; }
+      case 6: { const int n = len < 60 ? 0 : len < 120 ? 1 : len < 180 ? 2 : len < 240 ? 3 : len < 300 ? 4 : len < 600 ? 5 : 6;
+                static const char* nm[] = {"Under 1 minute", "1 - 2 minutes", "2 - 3 minutes", "3 - 4 minutes", "4 - 5 minutes", "5 - 10 minutes", "10+ minutes"};
+                r.gl = nm[n]; r.gk = num(n); break; }
+      case 7: { const long age = now - s.added; const int n = age < 86400 ? 0 : age < 7 * 86400 ? 1 : age < 30 * 86400 ? 2 : age < 90 * 86400 ? 3 : 4;
+                static const char* nm[] = {"Today", "Last week", "Last month", "Last 3 months", "Older"};
+                r.gl = nm[n]; r.gk = num(n); break; }
+      case 8: r.gl = kRankNames[best]; r.gk = num(best); break;
+      case 9: { const bool fav = app.IsFav(s); r.gl = fav ? "Favourites" : "Everything else"; r.gk = fav ? "0" : "1"; break; }
+      default: break;
+    }
+    rows.push_back(std::move(r));
+  }
+  std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.gk != b.gk ? a.gk < b.gk : a.sk < b.sk; });
+  st.view.sets.clear(); st.view.firstDiff.clear(); st.view.group.clear();
+  for (auto& r : rows) { st.view.sets.push_back(r.si); st.view.firstDiff.push_back(r.fd); st.view.group.push_back(r.gl); }
+  st.vSet = 0; st.diff = st.view.firstDiff.empty() ? 0 : st.view.firstDiff[0];
   if (keepMapIdx >= 0 && keepMapIdx < (int)app.maps.size()) {
-    int si = app.maps[keepMapIdx].set;
+    const int si = app.maps[keepMapIdx].set;
     for (int v = 0; v < (int)st.view.sets.size(); v++)
       if (st.view.sets[v] == si) {
         st.vSet = v;
         const auto& mm = app.sets[si].maps;
         for (int d = 0; d < (int)mm.size(); d++) if (mm[d] == keepMapIdx) st.diff = d;
+        // keep the same difficulty only while it still passes the filters
+        if (!sel::MapPasses(q, app, app.sets[si], app.maps[mm[st.diff]])) st.diff = st.view.firstDiff[v];
       }
+  } else if (!rows.empty()) {
+    st.diff = st.view.firstDiff[0];
   }
+}
+
+inline bool DiffOk(const App& app, const SelectScreenState& st, int setIdx, int d) {
+  const MapSet& s = app.sets[setIdx];
+  return d >= 0 && d < (int)s.maps.size() && sel::MapPasses(st.q, app, s, app.maps[s.maps[d]]);
 }
 
 inline int SelectedMap(const App& app, const SelectScreenState& st) {
@@ -193,16 +379,21 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
 
   // ── carousel ──
   {
-    struct It { bool isSet; int v, d, rows, at; };
+    struct It { bool isSet; int v, d, rows, at; bool hdr = false; };
     std::vector<It> items;
     int acc = 0, selRow = 0, selRows = 4;
     for (int v = 0; v < (int)st.view.sets.size(); v++) {
+      if (!st.view.group[v].empty() && (v == 0 || st.view.group[v] != st.view.group[v - 1])) {
+        items.push_back({false, v, 0, 3, acc, true});  // group heading
+        acc += 3;
+      }
       items.push_back({true, v, 0, 6, acc});
       if (v == st.vSet) selRow = acc;
       acc += 6;
       if (v == st.vSet) {
         const MapSet& s = app.sets[st.view.sets[v]];
         for (int d = 0; d < (int)s.maps.size(); d++) {
+          if (d != st.diff && !DiffOk(app, st, st.view.sets[v], d)) continue;  // hidden by the filters
           if (d == st.diff) { selRow = acc; selRows = 4; }
           items.push_back({false, v, d, 4, acc});
           acc += 4;
@@ -217,6 +408,19 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
     for (const It& it : items) {
       int r0 = (int)std::floor(vpC + (it.at - sc) + 0.5);
       if (r0 + it.rows <= vp0 - 1 || r0 >= vp1 + 1) continue;
+      if (it.hdr) {  // group heading: label + count + a rule, right-aligned like the cards
+        int n = 0;
+        for (int w = it.v; w < (int)st.view.sets.size() && st.view.group[w] == st.view.group[it.v]; w++) n++;
+        const double dn2 = (r0 + 1.5 - vpC) / ((vp1 - vp0) / 2.0), hx1 = rightEdge + 40 * dn2 * dn2 - 40, hx0 = hx1 - panelW + 60;
+        char cnt[24];
+        snprintf(cnt, sizeof cnt, "%d", n);
+        if (r0 + 1 >= vp0 && r0 + 1 < vp1) {
+          f.Text(hx0, rowC(r0 + 1), st.view.group[it.v], pal.Highlight1(), T_BOLD, hx1 - hx0 - 80);
+          f.Text(std::min(hx1, f.wu - 24), rowC(r0 + 1), cnt, pal.Light4(), T_RIGHT);
+          f.BoxPaint(hx0, rowY(r0 + 2) - 2, std::min(hx1, f.wu - 24), rowY(r0 + 2), [&](double, double) { return Paint{pal.Highlight1(), 0.35f}; });
+        }
+        continue;
+      }
       const bool isSelSet = it.isSet && it.v == st.vSet;
       const bool isSelDiff = !it.isSet && it.d == st.diff;
       const double cc = r0 + it.rows / 2.0;
@@ -259,12 +463,15 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
         put(r0 + 1, tx, s.title, col::White, T_BOLD, cr - tx - 20);
         put(r0 + 2, tx, s.artist, pal.Light1(), 0, cr - tx - 20);
         put(r0 + 4, tx, "mapped by " + s.creator, pal.Light2(), 0, (cr - tx) * 0.5);
+        const bool fav = app.IsFav(s);
+        if (fav || isSelSet) put(r0 + 1, cr - 3 * f.CellW(), fav ? "♥" : "♡", fav ? Hex(0xff6699) : pal.Light4(), T_BOLD);
         double dx = cr - 2 * f.CellW() * (double)s.maps.size();
         for (int k = (int)s.maps.size() - 1; k >= 0; k--) {
           put(r0 + 4, dx, "●", StarColour(StarsFor(app.maps[s.maps[k]], app.mods)), T_BOLD);
           dx += 2 * f.CellW();
         }
         if (r0 + 1 >= vp0 && r0 < vp1) f.AddHot(x0, std::max(y0, rowY(vp0)), x1, std::min(y1, rowY(vp1)), id);
+        if (isSelSet && r0 + 1 >= vp0 && r0 + 1 < vp1) f.AddHot(cr - 5 * f.CellW(), rowY(r0 + 1), cr, rowY(r0 + 2), ID_FAV);
       } else {
         const MapSet& s = app.sets[st.view.sets[it.v]];
         const MapEntry& m = app.maps[s.maps[it.d]];
@@ -433,12 +640,10 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
     f.Shape(sx0, sy0, sx1, sy1, 8, kShear, [&](double, double) { return Paint{pal.Highlight1(), 0.8f}; }, 1.6);
     std::string q = st.query;
     const bool caret = std::fmod(st.t, 1.0) < 0.55;
-    if (q.empty()) f.Text(sx0 + 28, rowC(5) + 3, "type to search", pal.Dark1(), T_DIM);
+    if (q.empty()) f.Text(sx0 + 28, rowC(5) + 3, "type to search  -  stars>5  bpm>180  length<120  ar=9  is:fav  rank=s", pal.Dark1(), T_DIM, sx1 - sx0 - 150);
     else f.Text(sx0 + 28, rowC(5) + 3, q + (caret ? "▏" : " "), col::White, T_BOLD, sx1 - sx0 - 140);
     char cnt[48];
-    int nmaps = 0;
-    for (int si : st.view.sets) nmaps += (int)app.sets[si].maps.size();
-    snprintf(cnt, sizeof cnt, "%d matches", nmaps);
+    snprintf(cnt, sizeof cnt, "%d matches", st.matchMaps);
     f.Text(sx1 - 14, rowC(5) + 3, cnt, pal.Light4(), T_RIGHT);
     f.AddHot(sx0, sy0, sx1, sy1, ID_SEARCH);
     // sort / group
@@ -454,7 +659,7 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
       x += w + 10;
     };
     chip("Sort", sel::kSortNames[st.sortMode], ID_SORT);
-    chip("Group", "None", -1);
+    chip("Group", sel::kGroupNames[st.groupMode], ID_GROUP);
     char mm[32];
     snprintf(mm, sizeof mm, "%.2fx", ModMultiplier(app.mods));
     {
@@ -479,6 +684,34 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
   }
 
   DrawToolbar(app, f, std::string(), true);
+
+  // ── toast (favourite added, beatmap deleted, ...) ──
+  if (!st.toast.empty() && st.t - st.toastT < 2.2) {
+    const double w = (Frame::TextCells(st.toast) + 6) * f.CellW(), x0 = (f.wu - w) / 2, y0 = rowY(footRow - 4), y1 = y0 + f.CellH() * 2;
+    f.ShapeSolid(x0, y0, x0 + w, y1, f.CellH(), 0, pal.Background6(), 0.96f);
+    f.Text(f.wu / 2, (y0 + y1) / 2, st.toast, col::White, T_BOLD | T_CENTER);
+  }
+
+  // ── delete confirmation ──
+  if (st.confirmDel && cur) {
+    f.Box(0, 0, f.wu, f.hu, col::Black, 0.6f);
+    const double pw = std::min(560.0, f.wu - 60), x0 = (f.wu - pw) / 2, y0 = f.UY(20), y1 = y0 + f.CellH() * 9;
+    f.CutText(x0 - 40, y0, x0 + pw + 40, y1);
+    f.Shadow(x0, y0, x0 + pw, y1, 12, kShear, 14, col::Black, 0.7f);
+    f.Shape(x0, y0, x0 + pw, y1, 12, kShear, [&](double, double) { return Paint{pal.Background5(), 0.98f}; });
+    f.Text(f.wu / 2, y0 + f.CellH() * 1.6, "Delete this beatmap?", col::White, T_BOLD | T_CENTER);
+    f.Text(f.wu / 2, y0 + f.CellH() * 3.0, cur->bm.artist + " - " + cur->bm.title, pal.Light1(), T_CENTER, pw - 40);
+    f.Text(f.wu / 2, y0 + f.CellH() * 4.2, "All difficulties are removed from disk. Scores are kept.", pal.Light3(), T_CENTER, pw - 40);
+    auto btn = [&](double bx, const char* label, RGB c, int id) {
+      const double bw = 14 * f.CellW(), by0 = y0 + f.CellH() * 6, by1 = by0 + f.CellH() * 1.8;
+      const bool hv = st.hover == id;
+      f.ShapeSolid(bx, by0, bx + bw, by1, 8, kShear, hv ? Mix(c, col::White, 0.25f) : c, 1);
+      f.Text(bx + bw / 2, (by0 + by1) / 2, label, {15, 15, 20}, T_BOLD | T_CENTER);
+      f.AddHot(bx, by0, bx + bw, by1, id);
+    };
+    btn(f.wu / 2 - 14 * f.CellW() - 14, "Y  Delete", Hex(0xff6677), ID_DELYES);
+    btn(f.wu / 2 + 14, "N  Cancel", Hex(0x66ccff), ID_DELNO);
+  }
 
   // ── mod select overlay ──
   if (st.modsOpen) {
@@ -537,20 +770,35 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
 inline void StepDiff(App& app, SelectScreenState& st, int dir) {
   if (st.view.sets.empty()) return;
   const int ns = (int)st.view.sets.size();
-  int nd = (int)app.sets[st.view.sets[st.vSet]].maps.size();
-  st.diff += dir;
-  if (st.diff >= nd) { st.vSet = (st.vSet + 1) % ns; st.diff = 0; }
-  else if (st.diff < 0) {
-    st.vSet = (st.vSet + ns - 1) % ns;
-    st.diff = (int)app.sets[st.view.sets[st.vSet]].maps.size() - 1;
+  for (int guard = 0; guard < 4000; guard++) {  // next difficulty that passes the filters (wraps over sets)
+    int nd = (int)app.sets[st.view.sets[st.vSet]].maps.size();
+    st.diff += dir;
+    if (st.diff >= nd) { st.vSet = (st.vSet + 1) % ns; st.diff = 0; }
+    else if (st.diff < 0) {
+      st.vSet = (st.vSet + ns - 1) % ns;
+      st.diff = (int)app.sets[st.view.sets[st.vSet]].maps.size() - 1;
+    }
+    if (DiffOk(app, st, st.view.sets[st.vSet], st.diff)) return;
   }
 }
+// Moves the difficulty selection to the nearest one that passes the filters.
+inline void FixDiff(const App& app, SelectScreenState& st) {
+  if (st.view.sets.empty()) return;
+  const int si = st.view.sets[st.vSet], n = (int)app.sets[si].maps.size();
+  st.diff = std::max(0, std::min(st.diff, n - 1));
+  for (int off = 0; off < n; off++)
+    for (int sg : {-1, 1}) {
+      if (DiffOk(app, st, si, st.diff + sg * off)) { st.diff += sg * off; return; }
+    }
+}
+
 inline void StepSet(App& app, SelectScreenState& st, int dir) {
   if (st.view.sets.empty()) return;
   const int ns = (int)st.view.sets.size();
   const double frac = (double)st.diff / std::max<size_t>(1, app.sets[st.view.sets[st.vSet]].maps.size());
   st.vSet = (st.vSet + dir + ns) % ns;
   st.diff = std::min<int>((int)app.sets[st.view.sets[st.vSet]].maps.size() - 1, (int)(frac * app.sets[st.view.sets[st.vSet]].maps.size()));
+  FixDiff(app, st);
 }
 
 inline void ToggleMod(App& app, unsigned bit) {
@@ -563,6 +811,7 @@ inline SelResult SelectScreen(App& app) {
   SelectScreenState st;
   st.query = g_selMem.query;
   st.sortMode = g_selMem.sort;
+  st.groupMode = g_selMem.group;
   RebuildView(app, st, g_selMem.mapIdx);
   app.input.SetFast(nullptr);
   app.input.Clear();
@@ -574,12 +823,38 @@ inline SelResult SelectScreen(App& app) {
     if (mi >= 0) g_selMem.mapIdx = mi;
     g_selMem.query = st.query;
     g_selMem.sort = st.sortMode;
+    g_selMem.group = st.groupMode;
   };
   auto setQuery = [&](const std::string& q) {
     int keep = SelectedMap(app, st);
     st.query = q;
     RebuildView(app, st, keep);
   };
+  auto toast = [&](const std::string& t) { st.toast = t; st.toastT = st.t; };
+  auto toggleFav = [&]() {
+    const int mi = SelectedMap(app, st);
+    if (mi < 0) return;
+    const MapSet& s = app.sets[app.maps[mi].set];
+    app.ToggleFav(s);
+    toast(app.IsFav(s) ? "Added to favourites" : "Removed from favourites");
+    RebuildView(app, st, mi);
+  };
+  auto deleteSelected = [&]() {
+    const int mi = SelectedMap(app, st);
+    st.confirmDel = false;
+    if (mi < 0) return;
+    const int si = app.maps[mi].set, v = st.vSet;
+    const std::string name = app.sets[si].title;
+    std::string err;
+    app.preview.Stop();  // the song file is about to vanish
+    if (!app.DeleteSet(si, &err)) { toast("Could not delete: " + err); return; }
+    g_selMem.mapIdx = 0;
+    RebuildView(app, st, -1);
+    if (!st.view.sets.empty()) { st.vSet = std::min(v, (int)st.view.sets.size() - 1); st.diff = st.view.firstDiff[st.vSet]; }
+    st.boardKey = "~";
+    toast("Deleted " + name);
+  };
+  auto cycleGroup = [&](int dir) { st.groupMode = (st.groupMode + dir + kNumGroups) % kNumGroups; setQuery(st.query); };
   auto openSettings = [&]() -> bool {  // true = quit the program
     commit();
     const int mi = SelectedMap(app, st);
@@ -606,10 +881,11 @@ inline SelResult SelectScreen(App& app) {
       if (e.kind == InEvent::MOUSE) {
         app.MousePx(e, app.mx, app.my);
         if (e.wheel && e.down) {
-          if (!st.modsOpen) StepDiff(app, st, (e.btn & 1) ? 1 : -1);
+          if (!st.modsOpen && !st.confirmDel) StepDiff(app, st, (e.btn & 1) ? 1 : -1);
         } else if (!e.motion && !e.wheel && e.down && e.btn == 0) {
           int id = HitTestHot(st.lastHot, lastU, app.mx, app.my);
-          if (id == ID_MODCLOSE) { st.modsOpen = false; app.SaveConf(); }
+          if (st.confirmDel) { if (id == ID_DELYES) deleteSelected(); else if (id == ID_DELNO || id < 0) st.confirmDel = false; }
+          else if (id == ID_MODCLOSE) { st.modsOpen = false; app.SaveConf(); }
           else if (id >= ID_MODCARD && id < ID_MODCLOSE) { int n; ToggleMod(app, ModList(n)[id - ID_MODCARD].bit); st.modCursor = id - ID_MODCARD; }
           else if (id == ID_BACK) { commit(); return {-1, true, false}; }
           else if (id == ID_MODS) st.modsOpen = true;
@@ -617,9 +893,12 @@ inline SelResult SelectScreen(App& app) {
           else if (id == ID_RANDOM && !st.view.sets.empty()) {
             st.vSet = rand() % st.view.sets.size();
             st.diff = rand() % app.sets[st.view.sets[st.vSet]].maps.size();
+            FixDiff(app, st);
           }
           else if (id == ID_LOGO) { if (play()) return {SelectedMap(app, st), false, false}; }
-          else if (id == ID_SORT) { st.sortMode = (st.sortMode + 1) % 4; setQuery(st.query); }
+          else if (id == ID_SORT) { st.sortMode = (st.sortMode + 1) % kNumSorts; setQuery(st.query); }
+          else if (id == ID_GROUP) cycleGroup(1);
+          else if (id == ID_FAV) toggleFav();
           else if (id >= ID_SCORE && id < ID_SCORE + 100) {  // watch the replay of a local score
             const int i = id - ID_SCORE, mi = SelectedMap(app, st);
             if (mi >= 0 && i < (int)st.board.size() && !app.maps[mi].bm.md5.empty()) {
@@ -629,7 +908,7 @@ inline SelResult SelectScreen(App& app) {
           }
           else if (id >= ID_SET && id < ID_DIFF) {
             int v = id - ID_SET;
-            if (v == st.vSet) { /* already selected */ } else { st.vSet = v; st.diff = 0; }
+            if (v == st.vSet) { /* already selected */ } else { st.vSet = v; st.diff = 0; FixDiff(app, st); }
           } else if (id >= ID_DIFF && id < ID_MODCARD) {
             int d = id - ID_DIFF;
             if (d == st.diff) { if (play()) return {SelectedMap(app, st), false, false}; }
@@ -641,6 +920,11 @@ inline SelResult SelectScreen(App& app) {
       if (e.ev == 3) continue;
       const int k = e.key;
       if ((e.mods & 4) && (k == 'c' || k == 'C')) { commit(); return {-1, false, true}; }
+      if (st.confirmDel) {
+        if (k == 'y' || k == 'Y') deleteSelected();
+        else if (k == 'n' || k == 'N' || k == K_ESC) st.confirmDel = false;
+        continue;
+      }
       if (st.modsOpen) {
         int n;
         ModList(n);
@@ -661,16 +945,20 @@ inline SelResult SelectScreen(App& app) {
       else if (k == K_RIGHT) StepSet(app, st, 1);
       else if (k == K_PGUP) { for (int i = 0; i < 5; i++) StepSet(app, st, -1); }
       else if (k == K_PGDN) { for (int i = 0; i < 5; i++) StepSet(app, st, 1); }
-      else if (k == K_HOME) { st.vSet = 0; st.diff = 0; }
+      else if (k == K_HOME) { st.vSet = 0; st.diff = 0; FixDiff(app, st); }
       else if (k == K_F1) st.modsOpen = true;
       else if (k == K_F2) {
         if (!st.view.sets.empty()) {
           st.vSet = rand() % st.view.sets.size();
           st.diff = rand() % app.sets[st.view.sets[st.vSet]].maps.size();
+          FixDiff(app, st);
         }
       } else if (k == K_F3) { if (openSettings()) return {-1, false, true}; }
       else if (k == K_F4) st.boardSrc = (st.boardSrc + 1) % 3;
-      else if (k == K_TAB) { st.sortMode = (st.sortMode + 1) % 4; setQuery(st.query); }
+      else if (k == K_TAB) { st.sortMode = (st.sortMode + 1) % kNumSorts; setQuery(st.query); }
+      else if ((e.mods & 4) && (k == 'g' || k == 'G')) cycleGroup((e.mods & 1) ? -1 : 1);
+      else if ((e.mods & 4) && (k == 'f' || k == 'F')) toggleFav();
+      else if (k == K_DEL) { if (SelectedMap(app, st) >= 0) st.confirmDel = true; }
       else if (k == K_BACKSPACE) { if (!st.query.empty()) { std::string q = st.query; q.pop_back(); setQuery(q); } }
       else if (k >= 32 && k < 127 && !(e.mods & 6)) { setQuery(st.query + (char)k); }
     }

@@ -16,6 +16,14 @@ struct SoundEvt {
   double t = 0;
 };
 
+// One recorded input (for replays): a cursor position, or a key going down / up. Times are game ms * 1000.
+struct ReplayEvt {
+  int32_t tUs = 0;
+  uint8_t kind = 0;  // 0 cursor, 1 key down, 2 key up
+  uint8_t bit = 0;
+  float x = 0, y = 0;
+};
+
 struct Popup {
   double time;
   Vec2 pos;
@@ -91,6 +99,8 @@ class Sim {
   // 1 = Sudden Death (any combo break fails), 2 = Perfect (anything but a 300 fails)
   void SetFailMode(int m) { failMode_ = m; }
   void SetSpunOut(bool on) { spunOut_ = on; }
+  // Logs every cursor / key input that reaches the sim (the single sink for the player, autoplay, Relax, Autopilot).
+  void SetRecorder(std::vector<ReplayEvt>* r) { rec_ = r; }
   bool Failed() const { return failed_; }
   double FailTime() const { return failTime_; }
   double DrainRate() const { return drain_; }
@@ -107,6 +117,9 @@ class Sim {
     curHist_.push_back({t, p});
     while (curHist_.size() > 2 && curHist_.front().first < t - 3000) curHist_.pop_front();
     cursor_ = p;
+    if (rec_) {  // at most one cursor sample per 8 ms; the latest one is flushed before every key event
+      if (t - recMoveT_ >= 8.0) RecMove(t); else recPending_ = true;
+    }
     // spinner rotation
     if (mask_ != 0) {
       for (size_t i = first_; i < objs_.size() && objs_[i].time <= t; i++) {
@@ -136,6 +149,10 @@ class Sim {
     const bool was = mask_ & b;
     if (down == was) return;
     mask_ = down ? (mask_ | b) : (mask_ & ~b);
+    if (rec_) {
+      RecMove(t);
+      rec_->push_back({Us(t), (uint8_t)(down ? 1 : 2), (uint8_t)bit, 0, 0});
+    }
     keyHist_.push_back({t, mask_});
     while (keyHist_.size() > 2 && keyHist_.front().first < t - 3000) keyHist_.pop_front();
     if (down) { keyCount_[bit & 3]++; Press(t); }
@@ -160,6 +177,12 @@ class Sim {
  private:
   static constexpr double kGrace = 20;  // ms: tolerate slightly-late event delivery
 
+  static int32_t Us(double t) { return (int32_t)std::max(-2e9, std::min(2e9, std::round(t * 1000.0))); }
+  void RecMove(double t) {
+    rec_->push_back({Us(t), 0, 0, (float)cursor_.x, (float)cursor_.y});
+    recMoveT_ = t;
+    recPending_ = false;
+  }
   Vec2 CursorAt(double t) const {
     if (curHist_.empty()) return cursor_;
     size_t lo = 0, hi = curHist_.size();
@@ -422,6 +445,9 @@ class Sim {
   int comboRes_ = 2;
   bool noFail_ = false, failed_ = false, spunOut_ = false;
   int failMode_ = 0;
+  std::vector<ReplayEvt>* rec_ = nullptr;
+  double recMoveT_ = -1e18;
+  bool recPending_ = false;
 };
 
 // ───────────────────────── autopilot ─────────────────────────
@@ -508,11 +534,14 @@ class Autopilot {
 // cursor is on it (sliders and spinners: until they end), so every hit lands at 0 ms.
 class Relax {
  public:
-  void Drive(Sim& sim, double upTo) {
+  // `cursor` (optional): an Autopilot that moves the cursor in lockstep, millisecond by millisecond — driving it a whole
+  // frame ahead would stamp every key press with the end of the frame (the sim clamps event times to be monotonic).
+  void Drive(Sim& sim, double upTo, Autopilot* cursor = nullptr) {
     if (last_ < -1e8) last_ = upTo - 1;
     const auto& O = sim.objs();
     const double R = sim.map().radius;
     for (double t = last_ + 1; t <= upTo; t += 1.0) {
+      if (cursor) sim.SetCursor(t, cursor->PosAt(t));
       bool want = false;
       for (size_t i = sim.FirstAlive(); i < O.size() && O[i].time <= t; i++) {
         const HitObject& o = O[i];
@@ -533,4 +562,23 @@ class Relax {
  private:
   double last_ = -1e9;
   int bit_ = 0;
+};
+
+// ───────────────────────── replay playback ─────────────────────────
+// Feeds a recorded input log back into a fresh Sim, in timestamp order.
+class ReplayDriver {
+ public:
+  explicit ReplayDriver(const std::vector<ReplayEvt>& ev) : ev_(ev) {}
+  void Drive(Sim& sim, double upTo) {
+    while (i_ < ev_.size() && ev_[i_].tUs / 1000.0 <= upTo) {
+      const ReplayEvt& e = ev_[i_++];
+      const double t = e.tUs / 1000.0;
+      if (e.kind == 0) sim.SetCursor(t, {e.x, e.y});
+      else sim.SetKey(t, e.bit & 3, e.kind == 1);
+    }
+  }
+
+ private:
+  const std::vector<ReplayEvt>& ev_;
+  size_t i_ = 0;
 };

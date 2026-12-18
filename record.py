@@ -143,7 +143,7 @@ def mouse_motion(r, x0, y0, x1, y1, n=40, dt=0.004):
 def main():
     scen, out = sys.argv[1], sys.argv[2]
     extra = sys.argv[3:]
-    if scen in ('select', 'scroll', 'settings', 'mods', 'search', 'game', 'results'):
+    if scen in ('select', 'scroll', 'replay', 'settings', 'mods', 'search', 'game', 'results'):
         extra = ['--select'] + extra
     if scen in ('browse', 'browse_dl'):
         extra = ['--browse'] + extra
@@ -187,6 +187,20 @@ def main():
         for i in range(int(os.environ.get('SCROLL_N', '30'))):
             r.send('\x1b[C'); r.wait(0.12)
         r.wait(0.5); r.snap('scrolled')
+    elif scen == 'replay':   # needs a replay + score in REC_HOME for the "toumeika" Normal map
+        for ch in 'toumeika':
+            r.send(f'\x1b[{ord(ch)}u'); r.wait(0.08)
+        r.send('\x1b[B'); r.wait(1.0); r.snap('board')
+        x, y = int(os.environ.get('REPLAY_X', '500')), int(os.environ.get('REPLAY_Y', '900'))
+        r.send(f'\x1b[<35;{x};{y}M'); r.wait(0.3); r.snap('hover')
+        r.send(f'\x1b[<0;{x};{y}M'); r.send(f'\x1b[<0;{x};{y}m'); r.wait(4.0); r.snap('watching')
+        r.wait(2.0); r.snap('watching2')
+        r.send('\x1b[27u'); r.wait(0.5); r.snap('paused')
+    elif scen == 'relaxrun':   # map path as arg; conf has mods=RX|AP so the run plays itself, then watch the replay
+        r.wait(2.0); r.snap('play')
+        r.wait(float(os.environ.get('RUN_WAIT', '48'))); r.snap('results')
+        r.send('\x1b[119u'); r.wait(6.0); r.snap('replay_play')
+        r.wait(float(os.environ.get('RUN_WAIT', '48'))); r.snap('replay_results')
     elif scen == 'skip':   # args: map path --auto ; checks the intro skip
         r.wait(1.2); r.snap('before')
         r.send('\x1b[32u'); r.wait(0.8); r.snap('after_skip')

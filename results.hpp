@@ -4,6 +4,7 @@
 #pragma once
 #include "lb.hpp"
 #include "play.hpp"
+#include "replay.hpp"
 
 enum class Outcome { Finished, Quit, Retry };
 struct RunResult {
@@ -14,6 +15,9 @@ struct RunResult {
   std::vector<float> errs;
   unsigned mods = 0;
   bool autoplay = false;
+  bool replay = false;               // this was a replay playback: nothing is saved
+  std::vector<ReplayEvt> rec;        // the recorded input log of a human play
+  float offsetMs = 0;                // audio offset in force during the play
   double w300 = 0, w100 = 0, w50 = 0;
   long score = 0;  // after mod multiplier
 };
@@ -76,7 +80,7 @@ inline UR ComputeUR(const std::vector<float>& e) {
 }
 
 namespace resdraw {
-enum { ID_BACK = 1, ID_RETRY, ID_STATS, ID_PANEL };
+enum { ID_BACK = 1, ID_RETRY, ID_STATS, ID_PANEL, ID_REPLAY };
 
 // Lazer's AccuracyCircle grade segments (classic colours); thresholds as fractions of the ring.
 inline void Circle(Frame& f, double cx, double cy, double R, double th, double prog, const std::string& rank, double letterAlpha) {
@@ -116,7 +120,7 @@ inline void Circle(Frame& f, double cx, double cy, double R, double th, double p
 }  // namespace resdraw
 
 inline void DrawResults(App& app, Frame& f, const Beatmap& bm, const RunResult& r, bool statsOpen, Smooth& panelX, double t, double dt, int hover, int localRank,
-                        const Img& bg) {
+                        const Img& bg, bool hasReplay = false) {
   using namespace resdraw;
   const Palette& pal = app.pal;
   const Stats& S = r.stats;
@@ -150,7 +154,7 @@ inline void DrawResults(App& app, Frame& f, const Beatmap& bm, const RunResult& 
     std::lock_guard<std::mutex> l(lb::Last().mu);
     if (!r.autoplay && !lb::Last().text.empty()) f.Text(x0 + 52, row(2.5) - 6, lb::Last().text, pal.Light3(), 0);
   }
-  f.Text(x0 + 52, row(1.5) - 6, r.autoplay ? "score not saved" : (localRank > 0 ? "local rank #" + std::to_string(localRank) : "local rank —"), pal.Light3(), 0);
+  f.Text(x0 + 52, row(1.5) - 6, (r.autoplay || r.replay) ? (r.replay ? "replay - score not saved" : "score not saved") : (localRank > 0 ? "local rank #" + std::to_string(localRank) : "local rank —"), pal.Light3(), 0);
   if (r.mods) f.Text(x1 - 20, row(1.0) - 6, ModString(r.mods), col::Yellow, T_BOLD | T_RIGHT);
 
   // title / artist
@@ -287,11 +291,13 @@ inline void DrawResults(App& app, Frame& f, const Beatmap& bm, const RunResult& 
 
   // footer
   std::vector<FooterBtn> btns = {{"↻", "Retry", Hex(0xffd966), ID_RETRY}, {"▤", "Statistics", Hex(0x66ccff), ID_STATS, statsOpen}};
+  if (hasReplay) btns.push_back({"▶", "Watch replay", Hex(0xb2ff66), ID_REPLAY});
   DrawFooter(app, f, btns, ID_BACK, hover);
 }
 
-// Returns true = retry.
-inline bool ResultsScreen(App& app, const Beatmap& bm, const RunResult& r, int localRank) {
+// 0 = back to song select, 1 = retry, 2 = watch the replay of this play.
+enum { RES_BACK = 0, RES_RETRY = 1, RES_REPLAY = 2 };
+inline int ResultsScreen(App& app, const Beatmap& bm, const RunResult& r, int localRank, bool hasReplay = false) {
   bool statsOpen = false;
   Smooth panelX;
   double t = 0, lastU = 1;
@@ -315,20 +321,22 @@ inline bool ResultsScreen(App& app, const Beatmap& bm, const RunResult& r, int l
           int id = -1;
           for (size_t i = lastHot.size(); i-- > 0;)
             if (ux >= lastHot[i].x0 && ux <= lastHot[i].x1 && uy >= lastHot[i].y0 && uy <= lastHot[i].y1) { id = lastHot[i].id; break; }
-          if (id == resdraw::ID_BACK) return false;
-          if (id == resdraw::ID_RETRY) return true;
+          if (id == resdraw::ID_BACK) return RES_BACK;
+          if (id == resdraw::ID_RETRY) return RES_RETRY;
+          if (id == resdraw::ID_REPLAY && hasReplay) return RES_REPLAY;
           if (id == resdraw::ID_STATS || id == resdraw::ID_PANEL) statsOpen = !statsOpen;
         }
         continue;
       }
       if (e.ev == 3) continue;
-      if ((e.mods & 4) && e.key == 'c') return false;
-      if (e.key == 'r' || e.key == 'R') return true;
+      if ((e.mods & 4) && e.key == 'c') return RES_BACK;
+      if (e.key == 'r' || e.key == 'R') return RES_RETRY;
+      if ((e.key == 'w' || e.key == 'W') && hasReplay) return RES_REPLAY;
       if (e.key == K_TAB || e.key == K_SPACE || e.key == 'd' || e.key == 'D') statsOpen = !statsOpen;
-      else if (e.key == K_ENTER || e.key == K_ESC || e.key == 'q') { if (statsOpen && e.key == K_ESC) statsOpen = false; else return false; }
+      else if (e.key == K_ENTER || e.key == K_ESC || e.key == 'q') { if (statsOpen && e.key == K_ESC) statsOpen = false; else return RES_BACK; }
     }
     Frame f(app.cv, *app.scr, app.avg, app.L);
-    DrawResults(app, f, bm, r, statsOpen, panelX, t, dt, hover, localRank, app.Backdrop(bm));
+    DrawResults(app, f, bm, r, statsOpen, panelX, t, dt, hover, localRank, app.Backdrop(bm), hasReplay);
     f.End();
     lastHot = f.hot;
     lastU = f.u;

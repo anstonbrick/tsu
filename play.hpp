@@ -10,6 +10,7 @@
 struct PlayOpts {
   unsigned mods = 0;
   bool autoplay = false;
+  bool replay = false;  // watching a recorded play
   double offsetMs = 0;
   const Img* bg = nullptr;
   VideoBg* video = nullptr;
@@ -342,6 +343,7 @@ inline void DrawPlay(Frame& f, const Sim& sim, double t, const PlayOpts& po, con
     if (!m.empty()) f.TextCell(cols - 2, 6, m, col::Yellow, T_BOLD | T_RIGHT);
   }
   if (po.autoplay) f.TextCell(cols / 2, 1, "AUTOPLAY", {255, 140, 200}, T_BOLD | T_CENTER);
+  if (po.replay) f.TextCell(cols / 2, 1, "REPLAY", {255, 140, 200}, T_BOLD | T_CENTER);
 
   // hit popups on the field
   for (auto& p : sim.popups()) {

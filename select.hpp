@@ -7,6 +7,7 @@
 #include "app.hpp"
 #include "lb.hpp"
 #include "osuapi.hpp"
+#include "replay.hpp"
 #include "settings.hpp"
 
 struct SelMem {
@@ -19,11 +20,12 @@ inline SelMem g_selMem;
 struct SelResult {
   int mapIdx = -1;
   bool back = false, quit = false;
+  std::string replay;  // non-empty: watch this replay file of the selected map
 };
 
 namespace sel {
 
-enum Ids : int { ID_BACK = 1, ID_MODS, ID_RANDOM, ID_OPTIONS, ID_LOGO, ID_SORT, ID_SEARCH, ID_SET = 1000, ID_DIFF = 2000, ID_MODCARD = 3000, ID_MODCLOSE = 3900 };
+enum Ids : int { ID_BACK = 1, ID_MODS, ID_RANDOM, ID_OPTIONS, ID_LOGO, ID_SORT, ID_SEARCH, ID_SET = 1000, ID_DIFF = 2000, ID_MODCARD = 3000, ID_MODCLOSE = 3900, ID_SCORE = 4000 };
 
 inline const char* kSortNames[] = {"Artist", "Title", "Difficulty", "Mapper"};
 
@@ -86,6 +88,7 @@ struct SelectScreenState {
   int hover = -1;
   std::string boardKey;
   std::vector<ScoreRec> board;
+  std::vector<char> boardReplay;  // board[i] has a replay file
   int boardSrc = 0;  // ranking panel source: 0 local, 1 tsu server, 2 osu! (official, read-only)
   double t = 0;
   BgFade bgf;
@@ -403,6 +406,10 @@ inline void DrawSelect(App& app, SelectScreenState& st, Frame& f, double dt) {
           f.ShapeSolid(lx + 4 * f.CellW(), rowC(rr + 1) - f.CellH() * 0.6, lx + 4 * f.CellW() + (sr.rank.size() + 2) * f.CellW(), rowC(rr + 1) + f.CellH() * 0.6, 6, 0, rc, 1);
           f.Text(lx + 4 * f.CellW() + (sr.rank.size() + 2) * f.CellW() / 2, rowC(rr + 1), sr.rank, {15, 15, 20}, T_BOLD | T_CENTER);
           f.Text(lx + 12 * f.CellW(), rowC(rr + 1), Commas(sr.score), col::White, T_BOLD);
+          if (i < (int)st.boardReplay.size() && st.boardReplay[i]) {  // a replay of this play is on disk: click to watch it
+            f.Text(lw - 50, rowC(rr + 2) - 3, "▶ replay", st.hover == ID_SCORE + i ? col::White : pal.Light4(), T_RIGHT | T_BOLD);
+            f.AddHot(lx - 12, ry0, lw - 28, ry1, ID_SCORE + i);
+          }
           char b2[64];
           snprintf(b2, sizeof b2, "%.2f%%  %dx", sr.acc * 100, sr.combo);
           f.Text(lx + 12 * f.CellW(), rowC(rr + 2) - 3, b2, pal.Light3(), 0);
@@ -613,6 +620,13 @@ inline SelResult SelectScreen(App& app) {
           }
           else if (id == ID_LOGO) { if (play()) return {SelectedMap(app, st), false, false}; }
           else if (id == ID_SORT) { st.sortMode = (st.sortMode + 1) % 4; setQuery(st.query); }
+          else if (id >= ID_SCORE && id < ID_SCORE + 100) {  // watch the replay of a local score
+            const int i = id - ID_SCORE, mi = SelectedMap(app, st);
+            if (mi >= 0 && i < (int)st.board.size() && !app.maps[mi].bm.md5.empty()) {
+              commit();
+              return {mi, false, false, ReplayPath(app.maps[mi].bm.md5, st.board[i].when)};
+            }
+          }
           else if (id >= ID_SET && id < ID_DIFF) {
             int v = id - ID_SET;
             if (v == st.vSet) { /* already selected */ } else { st.vSet = v; st.diff = 0; }
@@ -679,7 +693,14 @@ inline SelResult SelectScreen(App& app) {
         }
     }
     std::string key = mi >= 0 ? ScoreKey(app.maps[mi].bm) : "";
-    if (key != st.boardKey) { st.boardKey = key; st.board = key.empty() ? std::vector<ScoreRec>{} : LoadScores(key); }
+    if (key != st.boardKey) {
+      st.boardKey = key;
+      st.board = key.empty() ? std::vector<ScoreRec>{} : LoadScores(key);
+      st.boardReplay.assign(st.board.size(), 0);
+      std::error_code ec;
+      if (mi >= 0 && !app.maps[mi].bm.md5.empty())
+        for (size_t i = 0; i < st.board.size(); i++) st.boardReplay[i] = std::filesystem::exists(ReplayPath(app.maps[mi].bm.md5, st.board[i].when), ec);
+    }
 
     const double tp0 = NowS();
     Frame f(app.cv, *app.scr, app.avg, app.L);

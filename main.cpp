@@ -43,8 +43,11 @@ static void Loading(App& app, const Beatmap& bm, const std::string& msg) {
   app.Present();
 }
 
-static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::MultiCtx* mc = nullptr) {
+static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::MultiCtx* mc = nullptr, const Replay* rp = nullptr) {
   RunResult res;
+  const bool replay = rp != nullptr;  // watching a recorded play: inputs come from the log, nothing is saved
+  if (replay) mods = rp->mods;
+  res.replay = replay;
   res.mods = mods & ~M_AUTO;
   res.autoplay = mods & M_AUTO;
   const bool autoplay = res.autoplay;
@@ -82,20 +85,24 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
   audio.SetMusicGain(0.55f * app.MusicVol());
   audio.SetEffectGain(app.EffectVol());
   float appliedMaster = app.set.master;
-  audio.SetOffsetMs(app.offsetMs);
+  audio.SetOffsetMs(replay ? rp->offsetMs : app.offsetMs);
   audio.SetRate(rate);
   audio.Start(std::move(music), lead, {}, !app.noAudio);
 
   Sim sim(bm);
   Autopilot ap(bm);
   Relax relax;
-  sim.SetNoFail((mods & M_NF) || autoplay || mc);  // multiplayer: everybody finishes
-  if (!mc) sim.SetFailMode((mods & M_PF) ? 2 : (mods & M_SD) ? 1 : 0);
+  sim.SetNoFail((mods & M_NF) || autoplay || mc || replay);  // multiplayer: everybody finishes
+  std::vector<ReplayEvt> rec;
+  if (!autoplay && !replay && !mc) sim.SetRecorder(&rec);
+  static const std::vector<ReplayEvt> kNoEvents;
+  ReplayDriver replayDrv(replay ? rp->ev : kNoEvents);
+  if (!mc && !replay) sim.SetFailMode((mods & M_PF) ? 2 : (mods & M_SD) ? 1 : 0);
   sim.SetSpunOut(mods & M_SO);
   sim.SetSound([&](const SoundEvt& e) { hs.Play(audio, e); });
 
   app.Resize();
-  Session sess{&sim, &audio, &app.L, autoplay, app.caps.kittyKeys};
+  Session sess{&sim, &audio, &app.L, autoplay || replay, app.caps.kittyKeys};  // (autoplay / replay: real input is swallowed)
   sess.lockCursor = mods & M_AP;
   {
     std::lock_guard<std::mutex> g(g_sessMu);
@@ -120,7 +127,8 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
   PlayOpts po;
   po.mods = res.mods;
   po.autoplay = autoplay;
-  po.offsetMs = app.offsetMs;
+  po.replay = replay;
+  po.offsetMs = replay ? rp->offsetMs : app.offsetMs;
   po.mult = ModMultiplier(mods);
   po.bg = &app.Backdrop(orig);
   po.bgDim = 1.0 - app.set.dim;
@@ -228,9 +236,10 @@ static RunResult RunGame(App& app, const Beatmap& orig, unsigned mods, online::M
       po.retryProgress = retryHeld > 0 ? (float)std::min(1.0, (NowS() - retryHeld) / 0.5) : 0.f;
       if (!paused) {
         if (autoplay) ap.Drive(sim, gt);
+        else if (replay) replayDrv.Drive(sim, gt);
         else {
-          if (mods & M_AP) ap.DriveCursor(sim, gt);
-          if (mods & M_RX) relax.Drive(sim, gt);
+          if (mods & M_RX) relax.Drive(sim, gt, (mods & M_AP) ? &ap : nullptr);
+          else if (mods & M_AP) ap.DriveCursor(sim, gt);
         }
         for (int b = 0; b < 2; b++)
           if (sess.releaseAt[b] > 0 && gt >= sess.releaseAt[b]) { sim.SetKey(gt, b, false); sess.releaseAt[b] = -1; }
@@ -280,6 +289,8 @@ done:
     res.errs = sim.hitErrors();
   }
   res.w300 = bm.w300; res.w100 = bm.w100; res.w50 = bm.w50;
+  res.rec = std::move(rec);
+  res.offsetMs = (float)app.offsetMs;
   res.score = (long)(res.stats.score * po.mult);
   if (mc) { Stats fin = res.stats; fin.score = res.score; mc->report(fin, true); }
   audio.Stop();
@@ -500,15 +511,20 @@ int main(int argc, char** argv) {
     if (c.back) { inSelect = false; continue; }
     g_selMem.mapIdx = c.mapIdx;
     bool retry;
+    Replay rep;  // the replay on offer: the one just recorded, or one picked in song select
+    bool haveRep = false, watch = false;
+    if (!c.replay.empty() && LoadReplay(c.replay, rep) && rep.md5 == app.maps[c.mapIdx].bm.md5) haveRep = watch = true;
     do {
       retry = false;
       const Beatmap& bm = app.maps[c.mapIdx].bm;
       { std::lock_guard<std::mutex> l(lb::Last().mu); lb::Last().text.clear(); }
-      RunResult r = RunGame(app, bm, app.mods);
+      const bool wasWatch = watch;
+      watch = false;
+      RunResult r = RunGame(app, bm, wasWatch ? rep.mods : app.mods, nullptr, wasWatch ? &rep : nullptr);
       if (r.out == Outcome::Quit) break;
-      if (r.out == Outcome::Retry) { retry = true; continue; }
+      if (r.out == Outcome::Retry) { retry = true; watch = wasWatch; continue; }
       int localRank = 0;
-      if (!r.autoplay) {
+      if (!r.autoplay && !wasWatch) {
         auto prev = LoadScores(ScoreKey(bm));
         localRank = 1;
         for (auto& p : prev) if (p.score > r.score) localRank++;
@@ -519,8 +535,20 @@ int main(int argc, char** argv) {
         SaveScore(sr);
         RefreshBestScores();
         if (!(r.mods & M_AUTO)) lb::Submit(bm.md5, sr);  // tsu server only, if one is configured
+        haveRep = false;
+        if (!bm.md5.empty() && !r.rec.empty()) {  // keep the input log so the play can be watched again
+          Replay out;
+          out.md5 = bm.md5; out.mods = r.mods; out.score = r.score; out.acc = sr.acc; out.combo = sr.combo;
+          out.n300 = sr.n300; out.n100 = sr.n100; out.n50 = sr.n50; out.nMiss = sr.nMiss; out.rank = sr.rank; out.when = sr.when;
+          out.offsetMs = r.offsetMs;
+          out.ev = std::move(r.rec);
+          if (SaveReplay(out, ReplayPath(bm.md5, sr.when))) { rep = std::move(out); haveRep = true; }
+          PruneReplays(bm.md5, LoadScores(ScoreKey(bm)));
+        }
       }
-      retry = ResultsScreen(app, bm, r, localRank);
+      const int act = ResultsScreen(app, bm, r, localRank, haveRep);
+      retry = act != RES_BACK;
+      if (act == RES_REPLAY) watch = true;
     } while (retry);
   }
   app.input.Stop();

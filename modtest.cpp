@@ -2,8 +2,9 @@
 // usage: ./modtest map.osu...   (build: ./build.sh test)
 #include <cstdio>
 
-#include "sim.hpp"
 #include "meta.hpp"
+#include "replay.hpp"
+#include "sim.hpp"
 
 static int fails = 0;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("  FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -62,6 +63,39 @@ int main(int argc, char** argv) {
           if (bm.objs[i].kind == HitObject::Spinner && sim.state(i).result == J_300) ok++;
         CHECK(ok == spinners, "SO: %d / %d spinners 300", ok, spinners);
       }
+    }
+    // Replay: record an imperfect run (autopilot lagging 18 ms, then 40 ms), save, load, replay -> identical stats
+    for (double lag : {18.0, 40.0}) {
+      std::vector<ReplayEvt> rec;
+      Sim live(bm);
+      live.SetNoFail(true);
+      live.SetRecorder(&rec);
+      Autopilot ap(bm);
+      // cursor on time, key presses `lag` ms late -> a mix of 300/100/50 and some slider breaks; 7 ms frames
+      for (double t = -1000; t <= end; t += 1) {
+        live.SetCursor(t, ap.PosAt(t));
+        const int want = ap.MaskAt(t - lag);
+        for (int bit = 0; bit < 2; bit++)
+          if (((want >> bit) & 1) != ((live.mask() >> bit) & 1)) live.SetKey(t, bit, (want >> bit) & 1);
+        if (std::fmod(t + 1000, 7.0) == 0) live.Advance(t);
+      }
+      Replay r;
+      r.md5 = "00000000000000000000000000000000"; r.mods = 8; r.score = live.stats().score; r.when = 1;
+      r.ev = rec;
+      const std::string path = "/tmp/tsu-modtest.tsur";
+      CHECK(SaveReplay(r, path), "replay save failed");
+      Replay back;
+      CHECK(LoadReplay(path, back), "replay load failed");
+      CHECK(back.ev.size() == rec.size(), "replay lost events: %zu vs %zu", back.ev.size(), rec.size());
+      Sim again(bm);
+      again.SetNoFail(true);
+      ReplayDriver rd(back.ev);
+      for (double t = -1000; t <= end; t += 16) { rd.Drive(again, t); again.Advance(t); }  // different frame pacing than the live run
+      const Stats &A = live.stats(), &B = again.stats();
+      CHECK(A.n300 == B.n300 && A.n100 == B.n100 && A.n50 == B.n50 && A.nMiss == B.nMiss && A.maxCombo == B.maxCombo,
+            "replay mismatch (lag %.0f): live 300/100/50/x %d/%d/%d/%d combo %d  replay %d/%d/%d/%d combo %d", lag, A.n300, A.n100, A.n50, A.nMiss, A.maxCombo, B.n300, B.n100, B.n50, B.nMiss, B.maxCombo);
+      CHECK(A.score == B.score, "replay score mismatch %ld vs %ld", A.score, B.score);
+      if (lag == 40.0) printf("  replay: %zu events, live 300=%d 100=%d 50=%d miss=%d  replay 300=%d 100=%d 50=%d miss=%d\n", rec.size(), A.n300, A.n100, A.n50, A.nMiss, B.n300, B.n100, B.n50, B.nMiss);
     }
     // Relax + autopilot cursor: all hits without a key press from the player
     {

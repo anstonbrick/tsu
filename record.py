@@ -212,6 +212,12 @@ def main():
     elif scen == 'delete':    # run with --maps <scratch copy>: Delete then Y removes the set from disk
         r.send('\x1b[3~'); r.wait(0.6); r.snap('ask')
         r.send('y'); r.wait(1.0); r.snap('deleted')
+    elif scen == 'player':    # menu music: next / pause / resume / previous (run with REC_AUDIO=1 on a null sink)
+        r.send('\x1b[13u'); r.wait(3.0); r.snap('playing')
+        r.send('\x1b[C'); r.wait(3.0); r.snap('next')
+        r.send('\x1b[32u'); r.wait(2.5); r.snap('paused')
+        r.send('\x1b[32u'); r.wait(3.0); r.snap('resumed')
+        r.send('\x1b[D'); r.wait(3.0); r.snap('prev')
     elif scen == 'skip':   # args: map path --auto ; checks the intro skip
         r.wait(1.2); r.snap('before')
         r.send('\x1b[32u'); r.wait(0.8); r.snap('after_skip')

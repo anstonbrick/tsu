@@ -7,7 +7,7 @@
 enum class MenuResult { Play, Exit };
 
 namespace menu {
-enum { ID_LOGO = 1, ID_PLAY, ID_EDIT, ID_BROWSE, ID_EXIT, ID_SOLO, ID_MULTI, ID_LIST, ID_BACKBTN };
+enum { ID_LOGO = 1, ID_PLAY, ID_EDIT, ID_BROWSE, ID_EXIT, ID_SOLO, ID_MULTI, ID_LIST, ID_BACKBTN, ID_PREV, ID_PAUSE, ID_NEXT };
 enum class St { Initial, Top, Play };
 
 }  // namespace menu
@@ -22,7 +22,29 @@ inline MenuResult MainMenu(App& app) {
   int hover = -1;
   std::string toast;
   double toastT = 0;
-  int tip = rand() % 5;
+  int tip = rand() % 6;
+  // ── music player: the menu plays the previews of your maps; ◀◀ / ▶▶ / pause or the arrow keys steer it ──
+  int musicIdx = app.maps.empty() ? 0 : std::min<int>(std::max(0, g_selMem.mapIdx), (int)app.maps.size() - 1);
+  std::vector<int> hist;
+  bool paused = false;
+  double trackT = 0;
+  auto setTrack = [&](int mi) { musicIdx = mi; g_selMem.mapIdx = mi; trackT = 0; paused = false; };
+  auto nextTrack = [&]() {
+    if (app.sets.size() < 2) return;
+    const int curSet = app.maps[musicIdx].set;
+    int s;
+    do s = rand() % (int)app.sets.size(); while (s == curSet);
+    hist.push_back(musicIdx);
+    if (hist.size() > 50) hist.erase(hist.begin());
+    setTrack(app.sets[s].maps.front());
+  };
+  auto prevTrack = [&]() {
+    if (hist.empty()) { trackT = 0; if (!paused) { app.preview.Stop(); } return; }  // nothing earlier: start this one over
+    const int mi = hist.back();
+    hist.pop_back();
+    setTrack(mi);
+  };
+  auto togglePause = [&]() { paused = !paused; if (paused) app.preview.Stop(); else trackT = 0; };
   // 4 = multiplayer lobby
   auto multi = [&]() -> int {
     MultiOut mo = MultiScreen(app);
@@ -59,6 +81,7 @@ inline MenuResult MainMenu(App& app) {
       "Tip: Z and X are your keys. With a kitty terminal, key releases are tracked for sliders.",
       "Tip: Options (the gear, or O) has volume, background dim and the audio offset. Ctrl+Up/Down changes the volume anywhere.",
       "Tip: your pointer position is read in real window pixels — no cell snapping.",
+      "Tip: Left / Right skip to the previous / next song while you are in the menu, Space pauses the music.",
   };
   app.input.SetFast(nullptr);
   app.input.Clear();
@@ -84,6 +107,9 @@ inline MenuResult MainMenu(App& app) {
         case ID_SOLO: return 1;
         case ID_MULTI: return 4;
         case ID_GEAR: return 5;
+        case ID_PREV: prevTrack(); break;
+        case ID_NEXT: nextTrack(); break;
+        case ID_PAUSE: togglePause(); break;
         case ID_BACKBTN: st = st == St::Play ? St::Top : St::Initial; break;
         default: break;
       }
@@ -108,6 +134,9 @@ inline MenuResult MainMenu(App& app) {
       const int k = e.key;
       if ((e.mods & 4) && k == 'c') return MenuResult::Exit;
       int r = 0;
+      if (k == K_RIGHT && !app.maps.empty()) { nextTrack(); continue; }
+      if (k == K_LEFT && !app.maps.empty()) { prevTrack(); continue; }
+      if (k == K_SPACE && st != St::Initial && !app.maps.empty()) { togglePause(); continue; }
       if (st == St::Initial) {
         if (k == K_ENTER || k == K_SPACE || k == 'p' || k == 'P') st = St::Top;
         else if (k == K_ESC || k == 'q') return MenuResult::Exit;
@@ -133,15 +162,19 @@ inline MenuResult MainMenu(App& app) {
     const bool wide = st != St::Initial;
     Frame f(app.cv, *app.scr, app.avg, app.L);
     const Beatmap* cur = nullptr;
-    if (!app.maps.empty()) cur = &app.maps[std::min<int>(g_selMem.mapIdx, (int)app.maps.size() - 1)].bm;
+    if (!app.maps.empty()) cur = &app.maps[std::min<int>(musicIdx, (int)app.maps.size() - 1)].bm;
+    if (!paused && app.preview.Enabled()) {
+      trackT += dt;
+      if (trackT > 38) nextTrack();  // a preview clip is ~40 s: move on to the next song
+    }
     app.PaintBackdrop(f, bgf, cur, dt, 0.42f, {20, 24, 34}, {10, 12, 18});
     f.BoxPaint(0, 0, f.wu, f.hu, [&](double, double y) { return Paint{col::Black, (float)(0.1 + 0.25 * y / f.hu)}; });
 
     const double cx = logoX.To(wide ? f.wu * 0.30 : f.wu / 2, dt, 8), cy = f.hu / 2;
     const double o = open.To(wide ? 1 : 0, dt, 10);
     const double lr = std::min(150.0, f.hu * 0.2);
-    if (cur) app.preview.Request(*cur);
-    const double beat = cur ? BeatPulse(*cur, app.preview.SongMs(), t) : 0;
+    if (cur && !paused) app.preview.Request(*cur);
+    const double beat = cur && !paused ? BeatPulse(*cur, app.preview.SongMs(), t) : 0;
 
     // button strip
     if (o > 0.02) {
@@ -179,14 +212,24 @@ inline MenuResult MainMenu(App& app) {
       f.Text(cx, cy + lr + 34, "click the logo or press Enter", col::White, T_CENTER | T_DIM);
     }
 
-    // now playing ticker
+    // now playing ticker with the player buttons
     if (cur) {
-      const double y = f.UY(3) + 26;
+      const double y = f.UY(3) + 26, cw = f.CellW();
       const std::string s = cur->artist + " - " + cur->title;
-      const double w = (Frame::TextCells(s) + 10) * f.CellW();
+      const double w = (Frame::TextCells(s) + 24) * cw;
       f.Shape(-20, y - 15, w, y + 15, 8, kShear, [&](double, double) { return Paint{col::Black, 0.5f}; });
-      f.Text(24, y, "♪ ", app.pal.Highlight1(), T_BOLD);
-      f.Text(24 + 2 * f.CellW(), y, s, col::White, T_BOLD);
+      f.Text(24, y, paused ? "♪ " : "♫ ", app.pal.Highlight1(), T_BOLD);
+      f.Text(24 + 2 * cw, y, s, paused ? app.pal.Light3() : col::White, T_BOLD);
+      double bx = 24 + (2 + Frame::TextCells(s) + 2) * cw;
+      auto pb = [&](const char* g, int id) {
+        const bool hv = hover == id;
+        f.Text(bx, y, g, hv ? col::White : app.pal.Light2(), T_BOLD);
+        f.AddHot(bx - cw, y - 15, bx + (Frame::TextCells(g) + 1) * cw, y + 15, id);
+        bx += (Frame::TextCells(g) + 2.5) * cw;
+      };
+      pb("◀◀", ID_PREV);
+      pb(paused ? "▶" : "▮▮", ID_PAUSE);
+      pb("▶▶", ID_NEXT);
     }
 
     // footer tip + back button
